@@ -312,6 +312,57 @@ class PushqClientTest {
 
     // ------------------------------------------------------------------ tasks
 
+    enum Plan { PRO }
+
+    /** A typed body, as an application would model it. */
+    static final class SendDm {
+        @com.fasterxml.jackson.annotation.JsonProperty("account_id")
+        public final long accountId;
+        public final String text;
+        public final Instant at;
+        public final Plan plan;
+        public final String note = null;
+
+        SendDm(long accountId, String text, Instant at, Plan plan) {
+            this.accountId = accountId;
+            this.text = text;
+            this.at = at;
+            this.plan = plan;
+        }
+    }
+
+    @Test
+    void createTaskWithTypedJsonBodyKeepsTheModelsJson() throws IOException {
+        canned = new Canned(201, "application/json", TASK_JSON);
+
+        SendDm dm = new SendDm(42, "hi", Instant.parse("2026-01-02T03:04:05Z"), Plan.PRO);
+        TaskCreate task = TaskCreate.builder().path("/hooks/dm").jsonBody(dm).build();
+        assertTrue(task.getJsonBody() == dm, "getJsonBody returns the object as given");
+        client.createTask("q1", task);
+
+        assertEquals(
+                mapper.readTree("{\"account_id\":42,\"text\":\"hi\",\"at\":\"2026-01-02T03:04:05Z\","
+                        + "\"plan\":\"PRO\",\"note\":null}"),
+                requestJson().get("json_body"));
+    }
+
+    @Test
+    void createTaskWithJsonBodyUsesTheCallersMapper() throws IOException {
+        canned = new Canned(201, "application/json", TASK_JSON);
+
+        ObjectMapper camel = new ObjectMapper()
+                .setPropertyNamingStrategy(com.fasterxml.jackson.databind.PropertyNamingStrategies.UPPER_CAMEL_CASE)
+                .setSerializationInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())
+                .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        SendDm dm = new SendDm(42, "hi", Instant.parse("2026-01-02T03:04:05Z"), Plan.PRO);
+        client.createTask("q1", TaskCreate.builder().path("/hooks/dm").jsonBody(dm, camel).build());
+
+        assertEquals(
+                mapper.readTree("{\"account_id\":42,\"Text\":\"hi\",\"At\":\"2026-01-02T03:04:05Z\",\"Plan\":\"PRO\"}"),
+                requestJson().get("json_body"));
+    }
+
     @Test
     void createTaskWithJsonBodySendsJsonBodyField() throws IOException {
         canned = new Canned(201, "application/json", TASK_JSON);

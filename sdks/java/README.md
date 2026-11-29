@@ -75,7 +75,7 @@ A client-chosen `taskId` deduplicates: a second create with the same ID gets a
 Task task = client.createTask("emails", TaskCreate.builder()
     .taskId("welcome-user-9182")            // dedup key
     .path("/hooks/send-welcome")            // resolved against the queue's target.base_url
-    .jsonBody(Map.of("user_id", 9182))      // sent as json_body with Content-Type: application/json
+    .jsonBody(new SendWelcome(9182))        // any POJO/record/Map, serialized with Jackson; or .jsonBody(obj, yourMapper)
     .delaySeconds(30)                       // or .scheduleTime(Instant)
     .retry(RetryConfig.builder().maxAttempts(5).build()) // per-task override
     .build());

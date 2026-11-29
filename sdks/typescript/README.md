@@ -24,7 +24,7 @@ await pq.upsertQueue("account-42", {
 
 await pq.createTask("account-42", {
   path: "/hooks/send-message",     // resolved against the queue's baseUrl
-  jsonBody: { userId: 1 },
+  jsonBody: { userId: 1 },        // any JSON.stringify-able value: class instances, toJSON(), Zod output
   delaySeconds: 3600,              // or scheduleTime: new Date(...)
   taskId: "follow_up_abc",         // optional: dedup (409 on collision)
   retry: { maxAttempts: 3 },       // per-task override of the queue config

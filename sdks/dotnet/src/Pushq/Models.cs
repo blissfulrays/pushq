@@ -182,7 +182,15 @@ namespace Pushq
         public IDictionary<string, string>? Headers { get; set; }
         /// <summary>Raw body bytes. Exclusive with <see cref="JsonBody"/>. POST/PUT/PATCH only.</summary>
         public byte[]? Body { get; set; }
-        /// <summary>Any value serializable by System.Text.Json; sent with Content-Type: application/json.</summary>
+        /// <summary>
+        /// The request body as JSON, sent with Content-Type: application/json.
+        /// Any value System.Text.Json can serialize: your own classes and records,
+        /// anonymous objects, dictionaries, lists, <c>JsonElement</c> or
+        /// <c>JsonNode</c>. Serialized with its runtime type, honouring
+        /// <c>[JsonPropertyName]</c> and other attributes, using
+        /// <see cref="PushqClientOptions.JsonBodySerializerOptions"/>.
+        /// Exclusive with <see cref="Body"/>.
+        /// </summary>
         public object? JsonBody { get; set; }
         /// <summary>When to dispatch. Exclusive with <see cref="Delay"/>.</summary>
         public DateTimeOffset? ScheduleTime { get; set; }

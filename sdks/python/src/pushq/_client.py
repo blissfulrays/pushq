@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+import dataclasses
+import enum
+import json
+import uuid
+from collections.abc import Mapping
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Union
 from urllib.parse import quote
 
@@ -76,6 +82,49 @@ def _queue_config_wire(
     )
 
 
+def _jsonable(v: Any) -> Any:
+    """Convert a json_body value into plain JSON types.
+
+    Accepts dicts, lists and scalars plus Pydantic models (v2, and v1 or
+    ``pydantic.v1``), dataclasses, datetime/date/time, UUID, Decimal and
+    Enum, at any depth. Pydantic models are dumped in JSON mode with their
+    field aliases, so the receiver gets what ``model.model_dump_json()``
+    would produce.
+    """
+    if v is None or isinstance(v, (str, bool, int, float)):
+        return v
+    if not isinstance(v, type):
+        dump = getattr(v, "model_dump", None)  # Pydantic v2
+        if callable(dump):
+            return dump(mode="json", by_alias=True)
+        if hasattr(v, "__fields__") and callable(getattr(v, "json", None)):  # Pydantic v1
+            return json.loads(v.json(by_alias=True))
+        if dataclasses.is_dataclass(v):
+            return {f.name: _jsonable(getattr(v, f.name)) for f in dataclasses.fields(v)}
+    if isinstance(v, Mapping):
+        return {_json_key(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [_jsonable(x) for x in v]
+    if isinstance(v, enum.Enum):
+        return _jsonable(v.value)
+    if isinstance(v, (datetime, date, time)):
+        return v.isoformat()
+    if isinstance(v, (uuid.UUID, Decimal)):
+        return str(v)
+    raise TypeError(
+        f"pushq: json_body value of type {type(v).__name__} is not JSON-serializable; "
+        "pass a dict, list, Pydantic model or dataclass"
+    )
+
+
+def _json_key(k: Any) -> Any:
+    if isinstance(k, enum.Enum):
+        k = k.value
+    if isinstance(k, (str, int, float, bool)) or k is None:
+        return k
+    return str(k)
+
+
 def _task_create_wire(
     *,
     task_id: Optional[str],
@@ -107,7 +156,7 @@ def _task_create_wire(
         method=method,
         headers=headers,
         body_base64=base64.b64encode(body).decode() if body is not None else None,
-        json_body=json_body,
+        json_body=_jsonable(json_body),
         schedule_time=schedule,
         delay_seconds=delay_seconds,
         dispatch_deadline_seconds=dispatch_deadline_seconds,
@@ -120,7 +169,7 @@ class Pushq:
 
     >>> pq = Pushq(api_key="pq_...")  # hosted API; or Pushq("http://localhost:8080", ...)
     >>> pq.upsert_queue("account-42", rate_limits=RateLimits(max_dispatches_per_second=10))
-    >>> pq.create_task("account-42", path="/hooks/send", json_body={"user": 1},
+    >>> pq.create_task("account-42", path="/hooks/send", json_body={"user": 1},  # or a Pydantic model
     ...                delay_seconds=3600, task_id="follow_up_abc",
     ...                retry=Retry(max_attempts=3))
     """

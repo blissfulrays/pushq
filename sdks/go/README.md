@@ -26,7 +26,7 @@ pq.UpsertQueue(ctx, "account-42", pushq.QueueConfig{
 
 pq.CreateTask(ctx, "account-42", pushq.TaskCreate{
     Path:         "/hooks/send-message",
-    JSONBody:     map[string]any{"user_id": 1},
+    JSONBody:     map[string]any{"user_id": 1}, // or your own struct (json tags honoured)
     DelaySeconds: pushq.Float64(3600),
     TaskID:       "follow_up_abc",                       // dedup
     Retry:        &pushq.Retry{MaxAttempts: pushq.Int(3)}, // per-task override

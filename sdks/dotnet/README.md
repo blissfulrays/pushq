@@ -49,10 +49,15 @@ PushqTask task = await pushq.CreateTaskAsync("emails", new TaskCreate
 {
     TaskId = "welcome-user-42",                    // optional: deduplicates retries of this call
     Path = "/send",
-    JsonBody = new { to = "user@example.com", template = "welcome" },
+    JsonBody = new { to = "user@example.com", template = "welcome" }, // or your own class/record
     Delay = TimeSpan.FromMinutes(5),
 });
 ```
+
+`JsonBody` is serialized with its runtime type using System.Text.Json
+defaults (attributes honoured, nulls kept). To use your app's settings, set
+`JsonBodySerializerOptions` on `PushqClientOptions`, e.g.
+`new JsonSerializerOptions(JsonSerializerDefaults.Web)` for camelCase.
 
 ### Queues in folders
 
