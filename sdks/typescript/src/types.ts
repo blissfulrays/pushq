@@ -103,6 +103,19 @@ export interface TaskCreate {
   dispatchDeadlineSeconds?: number;
   /** Per-task override of the queue retry config (any subset). */
   retry?: RetryConfig;
+  /**
+   * Create the queue from this config if it doesn't exist yet. An existing
+   * queue is used unchanged: the config is never applied to it. `{}` creates
+   * the queue with server defaults. Not allowed on items of createTasks; pass
+   * it as createTasks' options instead.
+   */
+  createQueue?: QueueConfig;
+}
+
+/** Options for {@link Pushq.createTasks}. */
+export interface CreateTasksOptions {
+  /** Create the queue from this config if it doesn't exist, as on createTask. */
+  createQueue?: QueueConfig;
 }
 
 export interface Task {

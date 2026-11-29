@@ -83,6 +83,22 @@ describe.skipIf(!BIN)("pushq integration", () => {
     expect(stats.succeeded).toBe(1);
   });
 
+  it("createQueue creates a missing queue and leaves an existing one alone", async () => {
+    await expect(client.createTask("sdk-auto", { path: "/auto" })).rejects.toMatchObject({ code: "not_found" });
+    const cfg = { rateLimits: { maxDispatchesPerSecond: 7 }, target: { baseUrl: receiverURL } };
+    await client.createTask("sdk-auto", { path: "/auto", createQueue: cfg });
+    expect((await client.getQueue("sdk-auto")).rateLimits.maxDispatchesPerSecond).toBe(7);
+
+    await client.createTask("sdk-auto", {
+      path: "/auto",
+      createQueue: { rateLimits: { maxDispatchesPerSecond: 99 }, target: { baseUrl: receiverURL } },
+    });
+    expect((await client.getQueue("sdk-auto")).rateLimits.maxDispatchesPerSecond).toBe(7);
+
+    const res = await client.createTasks("sdk-auto-batch", [{ path: "/auto" }], { createQueue: { target: { baseUrl: receiverURL } } });
+    expect(res[0].task).toBeDefined();
+  });
+
   it("dedup collision surfaces as PushqError already_exists", async () => {
     await client.upsertQueue("sdk-dedup", { target: { baseUrl: receiverURL } });
     await client.createTask("sdk-dedup", { taskId: "same", path: "/x", delaySeconds: 60 });

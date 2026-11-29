@@ -19,6 +19,7 @@ from ._models import (
     BatchResult,
     Page,
     Queue,
+    QueueConfig,
     QueueStats,
     RateLimits,
     Retry,
@@ -138,6 +139,7 @@ def _task_create_wire(
     delay_seconds: Optional[float],
     dispatch_deadline_seconds: Optional[float],
     retry: Optional[Retry],
+    create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
 ) -> Dict[str, Any]:
     if body is not None and json_body is not None:
         raise ValueError("pushq: provide body or json_body, not both")
@@ -161,7 +163,36 @@ def _task_create_wire(
         delay_seconds=delay_seconds,
         dispatch_deadline_seconds=dispatch_deadline_seconds,
         retry=retry.to_wire() if retry else None,
+        create_queue=_create_queue_wire(create_queue),
     )
+
+
+def _create_queue_wire(cfg: Union[QueueConfig, Dict[str, Any], None]) -> Optional[Dict[str, Any]]:
+    """create_queue on the wire. An empty config is still sent ({}): it means
+    "create with server defaults"."""
+    if cfg is None:
+        return None
+    if isinstance(cfg, QueueConfig):
+        return cfg.to_wire()
+    if isinstance(cfg, Mapping):
+        return dict(cfg)
+    raise TypeError("pushq: create_queue must be a QueueConfig or a dict")
+
+
+def _batch_wire(tasks: Iterable[Dict[str, Any]],
+                create_queue: Union[QueueConfig, Dict[str, Any], None]) -> Dict[str, Any]:
+    tasks = list(tasks)
+    if any("create_queue" in t for t in tasks):
+        raise ValueError("pushq: pass create_queue to create_tasks, not inside a task")
+    wire = [_task_create_wire(
+        task_id=t.get("task_id"), url=t.get("url"), path=t.get("path"),
+        method=t.get("method"), headers=t.get("headers"), body=t.get("body"),
+        json_body=t.get("json_body"), schedule_time=t.get("schedule_time"),
+        delay_seconds=t.get("delay_seconds"),
+        dispatch_deadline_seconds=t.get("dispatch_deadline_seconds"),
+        retry=t.get("retry"),
+    ) for t in tasks]
+    return _prune(tasks=wire, create_queue=_create_queue_wire(create_queue))
 
 
 class Pushq:
@@ -291,26 +322,30 @@ class Pushq:
         dispatch_deadline_seconds: Optional[float] = None,
         task_id: Optional[str] = None,
         retry: Optional[Retry] = None,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
     ) -> Task:
+        """Enqueue a task. With ``create_queue``, a queue that doesn't exist
+        yet is created from that config first; an existing queue is used
+        unchanged (the config is ignored)."""
         wire = _task_create_wire(
             task_id=task_id, url=url, path=path, method=method, headers=headers,
             body=body, json_body=json_body, schedule_time=schedule_time,
             delay_seconds=delay_seconds, dispatch_deadline_seconds=dispatch_deadline_seconds,
-            retry=retry,
+            retry=retry, create_queue=create_queue,
         )
         return Task.from_wire(self._req("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire))
 
-    def create_tasks(self, queue: str, tasks: Iterable[Dict[str, Any]]) -> List[BatchResult]:
-        """Batch enqueue (≤500). Each item is the kwargs of create_task."""
-        wire = [_task_create_wire(
-            task_id=t.get("task_id"), url=t.get("url"), path=t.get("path"),
-            method=t.get("method"), headers=t.get("headers"), body=t.get("body"),
-            json_body=t.get("json_body"), schedule_time=t.get("schedule_time"),
-            delay_seconds=t.get("delay_seconds"),
-            dispatch_deadline_seconds=t.get("dispatch_deadline_seconds"),
-            retry=t.get("retry"),
-        ) for t in tasks]
-        w = self._req("POST", f"/v1/queues/{_seg(queue)}/tasks:batch", json={"tasks": wire})
+    def create_tasks(
+        self,
+        queue: str,
+        tasks: Iterable[Dict[str, Any]],
+        *,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+    ) -> List[BatchResult]:
+        """Batch enqueue (≤500). Each item is the kwargs of create_task.
+        ``create_queue`` works as on create_task, for the whole batch."""
+        w = self._req("POST", f"/v1/queues/{_seg(queue)}/tasks:batch",
+                      json=_batch_wire(tasks, create_queue))
         return [BatchResult.from_wire(r) for r in w.get("results", [])]
 
     def get_task(self, queue: str, task_id: str, *, view: str = "basic") -> Task:
@@ -417,20 +452,19 @@ class AsyncPushq:
             json_body=kwargs.get("json_body"), schedule_time=kwargs.get("schedule_time"),
             delay_seconds=kwargs.get("delay_seconds"),
             dispatch_deadline_seconds=kwargs.get("dispatch_deadline_seconds"),
-            retry=kwargs.get("retry"),
+            retry=kwargs.get("retry"), create_queue=kwargs.get("create_queue"),
         )
         return Task.from_wire(await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire))
 
-    async def create_tasks(self, queue: str, tasks: Iterable[Dict[str, Any]]) -> List[BatchResult]:
-        wire = [_task_create_wire(
-            task_id=t.get("task_id"), url=t.get("url"), path=t.get("path"),
-            method=t.get("method"), headers=t.get("headers"), body=t.get("body"),
-            json_body=t.get("json_body"), schedule_time=t.get("schedule_time"),
-            delay_seconds=t.get("delay_seconds"),
-            dispatch_deadline_seconds=t.get("dispatch_deadline_seconds"),
-            retry=t.get("retry"),
-        ) for t in tasks]
-        w = await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks:batch", json={"tasks": wire})
+    async def create_tasks(
+        self,
+        queue: str,
+        tasks: Iterable[Dict[str, Any]],
+        *,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+    ) -> List[BatchResult]:
+        w = await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks:batch",
+                            json=_batch_wire(tasks, create_queue))
         return [BatchResult.from_wire(r) for r in w.get("results", [])]
 
     async def get_task(self, queue: str, task_id: str, *, view: str = "basic") -> Task:

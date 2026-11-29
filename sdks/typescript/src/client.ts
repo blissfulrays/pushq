@@ -1,5 +1,5 @@
 import type {
-  Attempt, BatchResult, ListQueuesParams, ListTasksParams, Page, Queue,
+  Attempt, BatchResult, CreateTasksOptions, ListQueuesParams, ListTasksParams, Page, Queue,
   QueueConfig, QueuePatch, QueueStats, Task, TaskCreate,
 } from "./types.js";
 import {
@@ -113,10 +113,17 @@ export class Pushq {
     return taskFromWire(await this.request("POST", `/v1/queues/${enc(queue)}/tasks`, taskCreateToWire(task)));
   }
 
-  /** Enqueue up to 500 tasks; non-atomic, per-item results in order. */
-  async createTasks(queue: string, tasks: TaskCreate[]): Promise<BatchResult[]> {
+  /**
+   * Enqueue up to 500 tasks; non-atomic, per-item results in order.
+   * `opts.createQueue` creates a missing queue, as on createTask.
+   */
+  async createTasks(queue: string, tasks: TaskCreate[], opts: CreateTasksOptions = {}): Promise<BatchResult[]> {
+    if (tasks.some((t) => t.createQueue !== undefined)) {
+      throw new Error("pushq: pass createQueue in createTasks' options, not on a task");
+    }
     const w: any = await this.request("POST", `/v1/queues/${enc(queue)}/tasks:batch`, {
       tasks: tasks.map(taskCreateToWire),
+      ...(opts.createQueue ? { create_queue: queueConfigToWire(opts.createQueue) } : {}),
     });
     return (w.results ?? []).map(batchResultFromWire);
   }

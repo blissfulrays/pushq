@@ -180,6 +180,27 @@ public class ClientTests
     }
 
     [Fact]
+    public async Task CreateQueueIsSentOnTasksAndBatches()
+    {
+        var (c, rec) = Client();
+        rec.Status = HttpStatusCode.Created;
+        rec.Response = TaskJson;
+        var cfg = new QueueConfig { RateLimits = new RateLimits { MaxDispatchesPerSecond = 10 } };
+        await c.CreateTaskAsync("q", new TaskCreate { Path = "/p", CreateQueue = cfg });
+        await c.CreateTaskAsync("q", new TaskCreate { Path = "/p", CreateQueue = new QueueConfig() });
+        Assert.Equal(@"{""path"":""/p"",""create_queue"":{""rate_limits"":{""max_dispatches_per_second"":10}}}", rec.Requests[0].Body);
+        Assert.Equal(@"{""path"":""/p"",""create_queue"":{}}", rec.Requests[1].Body);
+
+        rec.Status = HttpStatusCode.OK;
+        rec.Response = @"{""results"":[]}";
+        await c.CreateTasksAsync("q", new[] { new TaskCreate { Path = "/p" } }, cfg);
+        Assert.Equal(@"{""tasks"":[{""path"":""/p""}],""create_queue"":{""rate_limits"":{""max_dispatches_per_second"":10}}}", rec.Requests[2].Body);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            c.CreateTasksAsync("q", new[] { new TaskCreate { Path = "/p", CreateQueue = cfg } }));
+    }
+
+    [Fact]
     public async Task ConflictingTaskFieldsAreRejectedLocally()
     {
         var (c, rec) = Client();

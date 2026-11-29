@@ -57,6 +57,18 @@ pq.create_task("account-42", path="/hooks/send-message",
                json_body=SendMessage(user_id=1, sent_at=datetime.now(timezone.utc)))
 ```
 
+Create the queue on the first enqueue instead of upserting it beforehand:
+`create_queue` is used only when the queue doesn't exist, and an existing
+queue is never changed by it.
+
+```python
+from pushq import QueueConfig
+
+pq.create_task("tenants/acme", path="/hooks/sync", json_body=payload,
+               create_queue=QueueConfig(rate_limits=RateLimits(max_dispatches_per_second=5),
+                                        target=Target(base_url="https://api.example.com")))
+```
+
 `AsyncPushq` mirrors the same surface with `async`/`await`.
 
 ## Verify deliveries (FastAPI)

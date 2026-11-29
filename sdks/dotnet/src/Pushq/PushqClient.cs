@@ -175,10 +175,21 @@ namespace Pushq
             => SendAsync<PushqTask>(HttpMethod.Post, QueuePath(queue) + "/tasks", Wire.TaskCreate(task, _bodyOptions), ct);
 
         /// <summary>Enqueues up to 500 tasks. Not atomic: each item succeeds or fails on its own.</summary>
-        public async Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, CancellationToken ct = default)
+        public Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, CancellationToken ct = default)
+            => CreateTasksAsync(queue, tasks, null, ct);
+
+        /// <summary>
+        /// Enqueues up to 500 tasks, first creating the queue from <paramref name="createQueue"/>
+        /// if it doesn't exist (an existing queue is used unchanged). Null means don't create.
+        /// </summary>
+        public async Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, QueueConfig? createQueue, CancellationToken ct = default)
         {
             if (tasks == null) throw new ArgumentNullException(nameof(tasks));
-            var body = new Dictionary<string, object?> { ["tasks"] = tasks.Select(t => Wire.TaskCreate(t, _bodyOptions)).ToList() };
+            var list = tasks.ToList();
+            if (list.Any(t => t?.CreateQueue != null))
+                throw new ArgumentException("pushq: pass createQueue to CreateTasksAsync, not on a task");
+            var body = new Dictionary<string, object?> { ["tasks"] = list.Select(t => Wire.TaskCreate(t, _bodyOptions)).ToList() };
+            if (createQueue != null) body["create_queue"] = Wire.QueueConfig(createQueue, null);
             var w = await SendAsync<BatchResponse>(HttpMethod.Post, QueuePath(queue) + "/tasks:batch", body, ct).ConfigureAwait(false);
             return w.Results ?? new List<BatchResult>();
         }
@@ -329,6 +340,7 @@ namespace Pushq
             if (t.Delay != null) w["delay_seconds"] = t.Delay.Value.TotalSeconds;
             if (t.DispatchDeadline != null) w["dispatch_deadline_seconds"] = t.DispatchDeadline.Value.TotalSeconds;
             if (t.Retry != null) w["retry"] = t.Retry;
+            if (t.CreateQueue != null) w["create_queue"] = QueueConfig(t.CreateQueue, null);
             return w;
         }
     }

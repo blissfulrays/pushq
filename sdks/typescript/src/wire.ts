@@ -143,6 +143,7 @@ export function taskCreateToWire(t: TaskCreate): Record<string, unknown> {
     delay_seconds: t.delaySeconds,
     dispatch_deadline_seconds: t.dispatchDeadlineSeconds,
     retry: retryToWire(t.retry),
+    create_queue: t.createQueue ? queueConfigToWire(t.createQueue) : undefined,
   }) ?? {};
 }
 

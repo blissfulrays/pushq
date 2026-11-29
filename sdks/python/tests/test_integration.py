@@ -9,7 +9,7 @@ import time
 import httpx
 import pytest
 
-from pushq import AsyncPushq, Pushq, PushqError, RateLimits, Retry, Target, verify_signature
+from pushq import AsyncPushq, Pushq, PushqError, QueueConfig, RateLimits, Retry, Target, verify_signature
 
 BIN = os.environ.get("PUSHQ_BIN")
 PORT = 18345
@@ -135,3 +135,29 @@ async def test_async_client(server):
         assert task.queue == "py-async"
         page = await pq.list_tasks("py-async")
         assert len(page.items) >= 1
+
+
+def test_create_queue_on_enqueue(server):
+    with Pushq(f"http://127.0.0.1:{PORT}") as pq:
+        cfg = QueueConfig(
+            rate_limits=RateLimits(max_dispatches_per_second=7, max_concurrent_dispatches=2),
+            target=Target(base_url=server["receiver_url"]),
+        )
+        with pytest.raises(PushqError) as e:
+            pq.create_task("py-auto", path="/auto")
+        assert e.value.code == "not_found"
+
+        pq.create_task("py-auto", path="/auto", json_body={"n": 1}, create_queue=cfg)
+        q = pq.get_queue("py-auto")
+        assert q.rate_limits.max_dispatches_per_second == 7
+
+        # An existing queue keeps its config.
+        pq.create_task("py-auto", path="/auto", create_queue=QueueConfig(
+            rate_limits=RateLimits(max_dispatches_per_second=99),
+            target=Target(base_url=server["receiver_url"])))
+        assert pq.get_queue("py-auto").rate_limits.max_dispatches_per_second == 7
+
+        res = pq.create_tasks("py-auto-batch", [{"path": "/auto"}, {"path": "/auto"}],
+                              create_queue={"target": {"base_url": server["receiver_url"]}})
+        assert all(r.task is not None for r in res)
+        wait_for(lambda: sum(1 for r in received if r["path"] == "/auto") >= 4, what="auto deliveries")

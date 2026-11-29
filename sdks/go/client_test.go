@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -135,5 +136,46 @@ func TestTypedJSONBody(t *testing.T) {
 		if string(got["json_body"]) != tc.want {
 			t.Fatalf("%s: json_body = %s, want %s", tc.name, got["json_body"], tc.want)
 		}
+	}
+}
+
+func TestCreateQueueOnEnqueue(t *testing.T) {
+	var bodies []map[string]json.RawMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]json.RawMessage
+		json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		if strings.HasSuffix(r.URL.Path, ":batch") {
+			json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			return
+		}
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]any{"id": "t1", "queue": "q", "state": "pending"})
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "k")
+	ctx := context.Background()
+
+	cfg := QueueConfig{RateLimits: &RateLimits{MaxDispatchesPerSecond: Float64(10)}}
+	if _, err := c.CreateTask(ctx, "q", TaskCreate{Path: "/p", CreateQueue: &cfg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateTask(ctx, "q", TaskCreate{Path: "/p", CreateQueue: &QueueConfig{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateTasks(ctx, "q", []TaskCreate{{Path: "/p"}}, WithCreateQueue(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(bodies[0]["create_queue"]); got != `{"rate_limits":{"max_dispatches_per_second":10}}` {
+		t.Errorf("create_queue = %s", got)
+	}
+	if got := string(bodies[1]["create_queue"]); got != `{}` {
+		t.Errorf("empty create_queue = %s", got)
+	}
+	if got := string(bodies[2]["create_queue"]); got != `{"rate_limits":{"max_dispatches_per_second":10}}` {
+		t.Errorf("batch create_queue = %s", got)
+	}
+	if _, err := c.CreateTasks(ctx, "q", []TaskCreate{{Path: "/p", CreateQueue: &cfg}}); err == nil {
+		t.Error("item-level CreateQueue in CreateTasks was accepted")
 	}
 }
