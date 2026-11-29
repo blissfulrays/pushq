@@ -83,6 +83,10 @@ type QueueStats struct {
 
 // TaskCreate is a task creation request. Exactly one of URL or Path; at most
 // one of Body or JSONBody; at most one of ScheduleTime or DelaySeconds.
+//
+// JSONBody is sent as JSON (Content-Type: application/json) and takes any
+// value encoding/json can marshal: your own structs (json tags honoured),
+// maps, slices, or a json.RawMessage of pre-encoded JSON.
 type TaskCreate struct {
 	TaskID                  string            `json:"task_id,omitempty"`
 	URL                     string            `json:"url,omitempty"`

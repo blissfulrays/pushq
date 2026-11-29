@@ -49,6 +49,14 @@ namespace Pushq
         /// dispose a supplied instance.
         /// </summary>
         public HttpClient? HttpClient { get; set; }
+        /// <summary>
+        /// How <see cref="TaskCreate.JsonBody"/> values are serialized. Null uses
+        /// System.Text.Json defaults, so the receiver gets the same JSON as
+        /// <c>JsonSerializer.Serialize(body)</c>. Pass your app's options (e.g.
+        /// <c>JsonSerializerOptions.Web</c> for camelCase) to match what your
+        /// endpoint expects.
+        /// </summary>
+        public JsonSerializerOptions? JsonBodySerializerOptions { get; set; }
     }
 
     /// <summary>
@@ -72,6 +80,7 @@ namespace Pushq
         private readonly bool _ownsHttp;
         private readonly string _base;
         private readonly string? _apiKey;
+        private readonly JsonSerializerOptions _bodyOptions;
 
         /// <summary>The hosted pushq API, used when no base URL is given.</summary>
         public const string DefaultBaseUrl = "https://api.pushqueue.dev";
@@ -91,6 +100,7 @@ namespace Pushq
             if (options == null) throw new ArgumentNullException(nameof(options));
             _base = (string.IsNullOrWhiteSpace(options.BaseUrl) ? DefaultBaseUrl : options.BaseUrl.Trim()).TrimEnd('/');
             _apiKey = options.ApiKey;
+            _bodyOptions = options.JsonBodySerializerOptions ?? Wire.DefaultBodyOptions;
             if (options.HttpClient != null)
             {
                 _http = options.HttpClient;
@@ -162,13 +172,13 @@ namespace Pushq
 
         /// <summary>Enqueues a task. Throws already_exists when <see cref="TaskCreate.TaskId"/> was used recently.</summary>
         public Task<PushqTask> CreateTaskAsync(string queue, TaskCreate task, CancellationToken ct = default)
-            => SendAsync<PushqTask>(HttpMethod.Post, QueuePath(queue) + "/tasks", Wire.TaskCreate(task), ct);
+            => SendAsync<PushqTask>(HttpMethod.Post, QueuePath(queue) + "/tasks", Wire.TaskCreate(task, _bodyOptions), ct);
 
         /// <summary>Enqueues up to 500 tasks. Not atomic: each item succeeds or fails on its own.</summary>
         public async Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, CancellationToken ct = default)
         {
             if (tasks == null) throw new ArgumentNullException(nameof(tasks));
-            var body = new Dictionary<string, object?> { ["tasks"] = tasks.Select(Wire.TaskCreate).ToList() };
+            var body = new Dictionary<string, object?> { ["tasks"] = tasks.Select(t => Wire.TaskCreate(t, _bodyOptions)).ToList() };
             var w = await SendAsync<BatchResponse>(HttpMethod.Post, QueuePath(queue) + "/tasks:batch", body, ct).ConfigureAwait(false);
             return w.Results ?? new List<BatchResult>();
         }
@@ -294,7 +304,9 @@ namespace Pushq
             return w;
         }
 
-        internal static Dictionary<string, object?> TaskCreate(TaskCreate t)
+        internal static readonly JsonSerializerOptions DefaultBodyOptions = new JsonSerializerOptions();
+
+        internal static Dictionary<string, object?> TaskCreate(TaskCreate t, JsonSerializerOptions bodyOptions)
         {
             if (t == null) throw new ArgumentNullException(nameof(t));
             if (t.Body != null && t.JsonBody != null)
@@ -309,7 +321,9 @@ namespace Pushq
             if (t.Method != null) w["method"] = t.Method;
             if (t.Headers != null) w["headers"] = t.Headers;
             if (t.Body != null) w["body_base64"] = Convert.ToBase64String(t.Body);
-            if (t.JsonBody != null) w["json_body"] = t.JsonBody;
+            // Serialized on its own, with its runtime type, so the SDK's wire
+            // settings (nulls dropped, enum naming) never change the body.
+            if (t.JsonBody != null) w["json_body"] = JsonSerializer.SerializeToElement(t.JsonBody, t.JsonBody.GetType(), bodyOptions);
             if (t.ScheduleTime != null)
                 w["schedule_time"] = t.ScheduleTime.Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
             if (t.Delay != null) w["delay_seconds"] = t.Delay.Value.TotalSeconds;

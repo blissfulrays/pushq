@@ -1,7 +1,10 @@
 package io.pushq;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -14,7 +17,7 @@ import java.util.Map;
  * TaskCreate task = TaskCreate.builder()
  *     .taskId("order-1234")                 // optional, for dedup
  *     .path("/hooks/charge")                // or .url("https://...")
- *     .jsonBody(Map.of("order", 1234))      // or .body(byte[])
+ *     .jsonBody(new ChargeOrder(1234))      // any POJO/record/Map, or .body(byte[])
  *     .delaySeconds(30)                     // or .scheduleTime(Instant)
  *     .retry(RetryConfig.builder().maxAttempts(5).build())
  *     .build();
@@ -46,8 +49,11 @@ public final class TaskCreate {
     @JsonProperty("body_base64")
     private final String bodyBase64;
 
-    @JsonProperty("json_body")
+    @JsonIgnore
     private final Object jsonBody;
+
+    @JsonProperty("json_body")
+    private final JsonNode jsonBodyTree;
 
     @JsonProperty("schedule_time")
     private final Instant scheduleTime;
@@ -69,6 +75,7 @@ public final class TaskCreate {
         this.headers = b.headers;
         this.bodyBase64 = b.bodyBase64;
         this.jsonBody = b.jsonBody;
+        this.jsonBodyTree = b.jsonBody == null ? null : b.jsonMapper.valueToTree(b.jsonBody);
         this.scheduleTime = b.scheduleTime;
         this.delaySeconds = b.delaySeconds;
         this.dispatchDeadlineSeconds = b.dispatchDeadlineSeconds;
@@ -103,6 +110,7 @@ public final class TaskCreate {
         return bodyBase64;
     }
 
+    /** The object passed to {@link Builder#jsonBody}, as given. */
     public Object getJsonBody() {
         return jsonBody;
     }
@@ -131,6 +139,7 @@ public final class TaskCreate {
         private Map<String, String> headers;
         private String bodyBase64;
         private Object jsonBody;
+        private ObjectMapper jsonMapper = Json.BODY_MAPPER;
         private boolean hasJsonBody;
         private Instant scheduleTime;
         private Double delaySeconds;
@@ -192,12 +201,27 @@ public final class TaskCreate {
         }
 
         /**
-         * Arbitrary object serialized with Jackson and sent as {@code json_body}
-         * (delivered with {@code Content-Type: application/json}).
-         * Exclusive with {@link #body}.
+         * Request body sent as {@code json_body} and delivered with
+         * {@code Content-Type: application/json}. Accepts any value Jackson can
+         * serialize: your own POJOs, records and enums, {@code Map}s, lists, or
+         * a {@link JsonNode}. Jackson annotations on your classes
+         * ({@code @JsonProperty}, {@code @JsonInclude}, ...) are honoured, null
+         * fields are kept, and {@code java.time} values are written as ISO-8601
+         * strings. Jackson modules on the classpath (Kotlin, JDK 8, ...) are
+         * picked up automatically. Exclusive with {@link #body}.
          */
         public Builder jsonBody(Object jsonBody) {
+            return jsonBody(jsonBody, Json.BODY_MAPPER);
+        }
+
+        /**
+         * Like {@link #jsonBody(Object)}, but serialized with your own
+         * {@link ObjectMapper} (e.g. the one your app is configured with, so
+         * the receiver gets exactly the JSON it expects).
+         */
+        public Builder jsonBody(Object jsonBody, ObjectMapper mapper) {
             this.jsonBody = jsonBody;
+            this.jsonMapper = mapper == null ? Json.BODY_MAPPER : mapper;
             this.hasJsonBody = true;
             return this;
         }

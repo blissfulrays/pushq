@@ -97,3 +97,43 @@ func TestDefaultBaseURL(t *testing.T) {
 		t.Errorf("explicit base = %q", got)
 	}
 }
+
+type sendDM struct {
+	AccountID int64     `json:"account_id"`
+	Text      string    `json:"text"`
+	At        time.Time `json:"at"`
+	Note      *string   `json:"note"`
+	secret    string
+}
+
+func TestTypedJSONBody(t *testing.T) {
+	var got map[string]json.RawMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]any{"id": "t1", "queue": "q", "state": "pending"})
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "k")
+	ctx := context.Background()
+
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		body any
+		want string
+	}{
+		{"struct", sendDM{AccountID: 42, Text: "hi", At: at, secret: "x"},
+			`{"account_id":42,"text":"hi","at":"2026-01-02T03:04:05Z","note":null}`},
+		{"pointer", &sendDM{AccountID: 1, At: at},
+			`{"account_id":1,"text":"","at":"2026-01-02T03:04:05Z","note":null}`},
+		{"raw", json.RawMessage(`{"pre":"encoded"}`), `{"pre":"encoded"}`},
+	} {
+		if _, err := c.CreateTask(ctx, "q", TaskCreate{Path: "/dm", JSONBody: tc.body}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if string(got["json_body"]) != tc.want {
+			t.Fatalf("%s: json_body = %s, want %s", tc.name, got["json_body"], tc.want)
+		}
+	}
+}

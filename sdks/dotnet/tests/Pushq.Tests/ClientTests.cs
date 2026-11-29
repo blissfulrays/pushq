@@ -138,6 +138,47 @@ public class ClientTests
         Assert.Equal(TaskState.Pending, t.State);
     }
 
+    private const string TaskJson = @"{""id"":""t1"",""queue"":""q"",""state"":""pending"",""url"":""/x"",""method"":""POST"",
+        ""schedule_time"":""2026-01-02T03:04:05Z"",""created_at"":""2026-01-02T03:04:05Z"",
+        ""dispatch_deadline_seconds"":600,""dispatch_count"":0,""response_count"":0}";
+
+    public enum Plan { Pro }
+
+    public sealed class SendDm
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("account_id")] public long AccountId { get; set; }
+        public string Text { get; set; } = "";
+        public Plan Plan { get; set; }
+        public string? Note { get; set; }
+    }
+
+    [Fact]
+    public async Task TypedJsonBodyIsSerializedAsTheModel()
+    {
+        var (c, rec) = Client();
+        rec.Status = HttpStatusCode.Created;
+        rec.Response = TaskJson;
+        object body = new SendDm { AccountId = 42, Text = "hi", Plan = Plan.Pro };
+        await c.CreateTaskAsync("q", new TaskCreate { Url = "https://a.example/x", JsonBody = body });
+        // Runtime type, STJ defaults: attributes honoured, nulls kept, enums as numbers.
+        Assert.Equal(@"{""url"":""https://a.example/x"",""json_body"":{""account_id"":42,""Text"":""hi"",""Plan"":0,""Note"":null}}", rec.Requests[0].Body);
+    }
+
+    [Fact]
+    public async Task JsonBodyUsesTheConfiguredSerializerOptions()
+    {
+        var rec = new Recorder();
+        var c = new PushqClient(new PushqClientOptions
+        {
+            BaseUrl = "http://pushq.test", HttpClient = new HttpClient(rec),
+            JsonBodySerializerOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web),
+        });
+        rec.Status = HttpStatusCode.Created;
+        rec.Response = TaskJson;
+        await c.CreateTaskAsync("q", new TaskCreate { Url = "https://a.example/x", JsonBody = new SendDm { AccountId = 1, Text = "hi" } });
+        Assert.Equal(@"{""url"":""https://a.example/x"",""json_body"":{""account_id"":1,""text"":""hi"",""plan"":0,""note"":null}}", rec.Requests[0].Body);
+    }
+
     [Fact]
     public async Task ConflictingTaskFieldsAreRejectedLocally()
     {

@@ -42,6 +42,21 @@ stats = pq.queue_stats("account-42", id_prefix="follow_up_")
 print(stats.pending, stats.errors_last_1h)
 ```
 
+`json_body` also takes Pydantic models (v2 and v1) and dataclasses, at any
+depth. Models are dumped in JSON mode by alias, so the receiver gets what
+`model.model_dump_json(by_alias=True)` would produce:
+
+```python
+from pydantic import BaseModel
+
+class SendMessage(BaseModel):
+    user_id: int
+    sent_at: datetime
+
+pq.create_task("account-42", path="/hooks/send-message",
+               json_body=SendMessage(user_id=1, sent_at=datetime.now(timezone.utc)))
+```
+
 `AsyncPushq` mirrors the same surface with `async`/`await`.
 
 ## Verify deliveries (FastAPI)

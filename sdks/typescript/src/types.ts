@@ -89,7 +89,12 @@ export interface TaskCreate {
   headers?: Record<string, string>;
   /** Raw body bytes or string. Exclusive with jsonBody. POST/PUT/PATCH only. */
   body?: Uint8Array | string;
-  /** Any JSON value, sent with Content-Type: application/json. */
+  /**
+   * Request body as JSON, sent with Content-Type: application/json. Any value
+   * JSON.stringify accepts: plain objects, class instances (own enumerable
+   * fields), objects with toJSON(), values parsed by Zod/Valibot, etc.
+   * Exclusive with body.
+   */
   jsonBody?: unknown;
   /** Exclusive with delaySeconds. */
   scheduleTime?: Date | string;
