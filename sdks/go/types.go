@@ -87,6 +87,11 @@ type QueueStats struct {
 // JSONBody is sent as JSON (Content-Type: application/json) and takes any
 // value encoding/json can marshal: your own structs (json tags honoured),
 // maps, slices, or a json.RawMessage of pre-encoded JSON.
+//
+// CreateQueue creates the queue from that config if it doesn't exist yet. An
+// existing queue is used unchanged: the config is never applied to it. A zero
+// QueueConfig creates the queue with server defaults. For CreateTasks use
+// WithCreateQueue instead.
 type TaskCreate struct {
 	TaskID                  string            `json:"task_id,omitempty"`
 	URL                     string            `json:"url,omitempty"`
@@ -99,6 +104,7 @@ type TaskCreate struct {
 	DelaySeconds            *float64          `json:"delay_seconds,omitempty"`
 	DispatchDeadlineSeconds *float64          `json:"dispatch_deadline_seconds,omitempty"`
 	Retry                   *Retry            `json:"retry,omitempty"`
+	CreateQueue             *QueueConfig      `json:"-"`
 }
 
 type Task struct {

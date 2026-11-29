@@ -28,6 +28,7 @@ await pq.createTask("account-42", {
   delaySeconds: 3600,              // or scheduleTime: new Date(...)
   taskId: "follow_up_abc",         // optional: dedup (409 on collision)
   retry: { maxAttempts: 3 },       // per-task override of the queue config
+  // createQueue: { rateLimits: { maxDispatchesPerSecond: 10 } }, // create the queue if missing
 });
 
 // Operate queues at runtime

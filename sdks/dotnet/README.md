@@ -51,6 +51,7 @@ PushqTask task = await pushq.CreateTaskAsync("emails", new TaskCreate
     Path = "/send",
     JsonBody = new { to = "user@example.com", template = "welcome" }, // or your own class/record
     Delay = TimeSpan.FromMinutes(5),
+    // CreateQueue = new QueueConfig { ... },      // create the queue if missing
 });
 ```
 

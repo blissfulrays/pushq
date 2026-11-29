@@ -30,6 +30,7 @@ pq.CreateTask(ctx, "account-42", pushq.TaskCreate{
     DelaySeconds: pushq.Float64(3600),
     TaskID:       "follow_up_abc",                       // dedup
     Retry:        &pushq.Retry{MaxAttempts: pushq.Int(3)}, // per-task override
+    // CreateQueue: &pushq.QueueConfig{...},             // create the queue if missing
 })
 ```
 

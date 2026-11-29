@@ -12,6 +12,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -163,9 +164,28 @@ public final class Pushq {
      * request order). {@code POST /v1/queues/{queue}/tasks:batch}.
      */
     public List<BatchResult> createTasks(String queue, List<TaskCreate> tasks) {
+        return createTasks(queue, tasks, null);
+    }
+
+    /**
+     * Like {@link #createTasks(String, List)}, creating the queue from
+     * {@code createQueue} first if it doesn't exist (an existing queue is used
+     * unchanged). Null means don't create.
+     */
+    public List<BatchResult> createTasks(String queue, List<TaskCreate> tasks, QueueConfig createQueue) {
         Objects.requireNonNull(tasks, "tasks is required");
-        JsonNode root = sendJson("POST", queuePath(queue) + "/tasks:batch",
-                Collections.singletonMap("tasks", tasks), JsonNode.class);
+        for (TaskCreate t : tasks) {
+            if (t != null && t.getCreateQueue() != null) {
+                throw new IllegalArgumentException(
+                        "pushq: pass createQueue to createTasks, not on a task");
+            }
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("tasks", tasks);
+        if (createQueue != null) {
+            body.put("create_queue", createQueue);
+        }
+        JsonNode root = sendJson("POST", queuePath(queue) + "/tasks:batch", body, JsonNode.class);
         JsonNode results = root == null ? null : root.get("results");
         if (results == null || results.isNull()) {
             return Collections.emptyList();

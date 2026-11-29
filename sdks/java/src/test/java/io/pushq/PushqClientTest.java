@@ -364,6 +364,29 @@ class PushqClientTest {
     }
 
     @Test
+    void createQueueIsSentOnTasksAndBatches() throws IOException {
+        canned = new Canned(201, "application/json", TASK_JSON);
+        QueueConfig cfg = QueueConfig.builder()
+                .rateLimits(RateLimits.builder().maxDispatchesPerSecond(10).build())
+                .build();
+        client.createTask("q1", TaskCreate.builder().path("/p").createQueue(cfg).build());
+        assertEquals(mapper.readTree("{\"rate_limits\":{\"max_dispatches_per_second\":10.0}}"),
+                requestJson().get("create_queue"));
+
+        client.createTask("q1", TaskCreate.builder().path("/p").createQueue(new QueueConfig()).build());
+        assertEquals(mapper.readTree("{}"), requestJson().get("create_queue"));
+
+        canned = new Canned(200, "application/json", "{\"results\":[]}");
+        client.createTasks("q1", List.of(TaskCreate.builder().path("/p").build()), cfg);
+        JsonNode batch = requestJson();
+        assertEquals(10.0, batch.at("/create_queue/rate_limits/max_dispatches_per_second").asDouble());
+        assertFalse(batch.at("/tasks/0").has("create_queue"));
+
+        assertThrows(IllegalArgumentException.class, () -> client.createTasks("q1",
+                List.of(TaskCreate.builder().path("/p").createQueue(cfg).build())));
+    }
+
+    @Test
     void createTaskWithJsonBodySendsJsonBodyField() throws IOException {
         canned = new Canned(201, "application/json", TASK_JSON);
 

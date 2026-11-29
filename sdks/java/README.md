@@ -78,6 +78,7 @@ Task task = client.createTask("emails", TaskCreate.builder()
     .jsonBody(new SendWelcome(9182))        // any POJO/record/Map, serialized with Jackson; or .jsonBody(obj, yourMapper)
     .delaySeconds(30)                       // or .scheduleTime(Instant)
     .retry(RetryConfig.builder().maxAttempts(5).build()) // per-task override
+    // .createQueue(QueueConfig.builder()...build())      // create the queue if missing
     .build());
 
 System.out.println("enqueued " + task.getId() + ", runs at " + task.getScheduleTime());

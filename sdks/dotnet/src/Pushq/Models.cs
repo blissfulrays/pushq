@@ -200,6 +200,13 @@ namespace Pushq
         public TimeSpan? DispatchDeadline { get; set; }
         /// <summary>Per-task override of the queue's retry policy (any subset).</summary>
         public RetryConfig? Retry { get; set; }
+        /// <summary>
+        /// Create the queue from this config if it doesn't exist yet. An existing
+        /// queue is used unchanged: the config is never applied to it. An empty
+        /// <c>new QueueConfig()</c> creates the queue with server defaults. For
+        /// batches, pass the config to <c>CreateTasksAsync</c> instead.
+        /// </summary>
+        public QueueConfig? CreateQueue { get; set; }
     }
 
     /// <summary>The outcome of a task's most recent attempt.</summary>

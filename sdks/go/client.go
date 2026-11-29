@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -188,16 +189,38 @@ func (c *Client) CreateTask(ctx context.Context, queue string, t TaskCreate) (*T
 	return &out, nil
 }
 
+// CreateTasksOption configures CreateTasks.
+type CreateTasksOption func(*createTasksOptions)
+
+type createTasksOptions struct{ createQueue *QueueConfig }
+
+// WithCreateQueue makes CreateTasks create the queue from cfg if it doesn't
+// exist yet, as TaskCreate.CreateQueue does for CreateTask.
+func WithCreateQueue(cfg QueueConfig) CreateTasksOption {
+	return func(o *createTasksOptions) { o.createQueue = &cfg }
+}
+
 // CreateTasks enqueues up to 500 tasks; non-atomic, per-item results in order.
-func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCreate) ([]BatchResult, error) {
+func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCreate, opts ...CreateTasksOption) ([]BatchResult, error) {
+	var o createTasksOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	wire := make([]map[string]any, len(tasks))
 	for i, t := range tasks {
+		if t.CreateQueue != nil {
+			return nil, errors.New("pushq: use WithCreateQueue for CreateTasks, not TaskCreate.CreateQueue")
+		}
 		wire[i] = taskCreateWire(t)
+	}
+	body := map[string]any{"tasks": wire}
+	if o.createQueue != nil {
+		body["create_queue"] = queueConfigWire(*o.createQueue, "")
 	}
 	var out struct {
 		Results []BatchResult `json:"results"`
 	}
-	if err := c.do(ctx, "POST", "/v1/queues/"+esc(queue)+"/tasks:batch", map[string]any{"tasks": wire}, &out); err != nil {
+	if err := c.do(ctx, "POST", "/v1/queues/"+esc(queue)+"/tasks:batch", body, &out); err != nil {
 		return nil, err
 	}
 	return out.Results, nil
@@ -373,6 +396,9 @@ func taskCreateWire(t TaskCreate) map[string]any {
 	}
 	if t.JSONBody != nil {
 		set("json_body", t.JSONBody)
+	}
+	if t.CreateQueue != nil {
+		set("create_queue", queueConfigWire(*t.CreateQueue, ""))
 	}
 	if t.ScheduleTime != nil {
 		set("schedule_time", t.ScheduleTime.UTC().Format(time.RFC3339Nano))

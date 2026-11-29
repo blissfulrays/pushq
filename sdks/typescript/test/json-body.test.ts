@@ -36,3 +36,15 @@ describe("jsonBody", () => {
     expect(bodies[1].json_body).toEqual({ price: { amount: "9.50", currency: "USD" } });
   });
 });
+
+describe("createQueue", () => {
+  it("is sent on tasks and batches, and rejected on batch items", async () => {
+    const bodies: any[] = [];
+    const pq = new Pushq({ baseUrl: "http://pushq.test", fetch: recordingFetch(bodies) });
+    await pq.createTask("q", { path: "/p", createQueue: { rateLimits: { maxDispatchesPerSecond: 10 } } });
+    await pq.createTask("q", { path: "/p", createQueue: {} });
+    expect(bodies[0].create_queue).toEqual({ rate_limits: { max_dispatches_per_second: 10 } });
+    expect(bodies[1].create_queue).toEqual({});
+    await expect(pq.createTasks("q", [{ path: "/p", createQueue: {} }])).rejects.toThrow(/options/);
+  });
+});

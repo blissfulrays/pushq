@@ -264,5 +264,26 @@ class Page:
     next_page_token: Optional[str] = None
 
 
+@dataclass
+class QueueConfig:
+    """Settings for a queue created on enqueue: pass it as
+    ``create_task(..., create_queue=QueueConfig(...))``. It is used only when
+    the queue doesn't exist yet; an existing queue is never changed by it.
+    Unset fields take the server defaults."""
+
+    rate_limits: Optional[RateLimits] = None
+    retry: Optional["Retry"] = None
+    target: Optional["Target"] = None
+    dead_letter_queue: Optional[str] = None
+
+    def to_wire(self) -> Dict[str, Any]:
+        return _prune(
+            rate_limits=self.rate_limits.to_wire() if self.rate_limits else None,
+            retry=self.retry.to_wire() if self.retry else None,
+            target=self.target.to_wire() if self.target else None,
+            dead_letter_queue=self.dead_letter_queue,
+        )
+
+
 def _prune(**kwargs: Any) -> Dict[str, Any]:
     return {k: v for k, v in kwargs.items() if v is not None}

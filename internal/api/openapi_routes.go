@@ -93,10 +93,13 @@ var routeDocs = map[string]opDoc{
 	"POST /v1/queues/{queue}/tasks": {Tag: "Tasks", Summary: "Enqueue a task", Access: accessWrite,
 		Request: types.TaskCreate{}, Response: types.TaskResponse{}, Status: 201,
 		Description: "Set exactly one of `url` or `path` (resolved against the queue's `target.base_url`). " +
-			"A `task_id` deduplicates: reusing one within the dedup window fails with `already_exists`."},
+			"A `task_id` deduplicates: reusing one within the dedup window fails with `already_exists`. " +
+			"With `create_queue`, a missing queue is created from that config first (the task is validated before anything is created); " +
+			"an existing queue is used unchanged. The response then carries `X-Pushq-Queue: created | existing`."},
 	"POST /v1/queues/{queue}/tasks:batch": {Tag: "Tasks", Summary: "Enqueue up to 500 tasks", Access: accessWrite,
 		Request: types.TaskBatchCreate{}, Response: types.BatchResponse{},
-		Description: "Not atomic: each item succeeds or fails on its own; results are in request order."},
+		Description: "Not atomic: each item succeeds or fails on its own; results are in request order. " +
+			"`create_queue` creates a missing queue, as for a single task, and sets `X-Pushq-Queue: created | existing`."},
 	"GET /v1/queues/{queue}/tasks": {Tag: "Tasks", Summary: "List tasks (newest first)", Access: accessRead, Response: types.TaskList{},
 		Query: []queryParam{{Name: "state", Doc: "Only tasks in this state.", Enum: []string{"pending", "running", "succeeded", "failed"}},
 			{Name: "id_prefix", Doc: "Only IDs starting with this."}, taskView, pageSize, pageToken}},

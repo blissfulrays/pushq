@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -10,6 +11,82 @@ import (
 
 const maxBatchTasks = 500
 
+// QueueResultHeader tells a caller that sent create_queue whether the queue
+// was "created" by this request or already "existing".
+const QueueResultHeader = "X-Pushq-Queue"
+
+// enqueueTarget is the queue an enqueue writes to. When the queue is missing
+// and the request carries create_queue, q is unset and plan holds the queue
+// to create once the tasks have validated.
+type enqueueTarget struct {
+	q       store.Queue
+	plan    *store.QueueUpsert
+	created bool
+}
+
+func (t enqueueTarget) hasBaseURL() bool {
+	if t.plan != nil {
+		return t.plan.Target.BaseURL != ""
+	}
+	return t.q.Target.BaseURL != ""
+}
+
+// resolveEnqueueQueue looks up the request's queue. A create_queue config is
+// validated even when the queue exists, so a bad config fails on the first
+// call rather than on the first call that happens to create the queue.
+func (s *Server) resolveEnqueueQueue(r *http.Request, cfg *types.QueuePut) (enqueueTarget, error) {
+	var plan *store.QueueUpsert
+	if cfg != nil {
+		u, err := queuePutToUpsert(queueParam(r), *cfg)
+		if err != nil {
+			return enqueueTarget{}, errf("create_queue: %v", err)
+		}
+		mapUpsert(r, &u)
+		u.KeepSecret = false
+		plan = &u
+	}
+	q, err := s.Store.GetQueue(r.Context(), inName(r, queueParam(r)))
+	if err == nil {
+		return enqueueTarget{q: q}, nil
+	}
+	if plan != nil && errors.Is(err, store.ErrNotFound) {
+		return enqueueTarget{plan: plan}, nil
+	}
+	return enqueueTarget{}, err
+}
+
+// ensureQueue creates a planned queue. Losing a race with another first
+// enqueue to the same name is fine: the winner's queue is used.
+func (s *Server) ensureQueue(r *http.Request, t *enqueueTarget) error {
+	if t.plan == nil {
+		return nil
+	}
+	q, err := s.Store.CreateQueue(r.Context(), *t.plan, s.Now())
+	switch {
+	case err == nil:
+		t.created = true
+	case errors.Is(err, store.ErrAlreadyExists):
+		if q, err = s.Store.GetQueue(r.Context(), t.plan.Name); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	t.q, t.plan = q, nil
+	return nil
+}
+
+func setQueueResult(w http.ResponseWriter, cfg *types.QueuePut, t enqueueTarget) {
+	if cfg == nil {
+		return
+	}
+	if t.created {
+		w.Header().Set(QueueResultHeader, "created")
+	} else {
+		w.Header().Set(QueueResultHeader, "existing")
+	}
+}
+
 func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 	queue := inName(r, queueParam(r))
 	var body types.TaskCreate
@@ -18,22 +95,38 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	q, err := s.Store.GetQueue(r.Context(), queue)
+	target, err := s.resolveEnqueueQueue(r, body.CreateQueue)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
 	now := s.Now()
-	nt, err := taskCreateToNewTask(queue, body, s.Limits, q.Target.BaseURL != "", now)
+	// Validate the task before creating anything, so a bad task never
+	// leaves an empty queue behind.
+	nt, err := taskCreateToNewTask(queue, body, s.Limits, target.hasBaseURL(), now)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
+	}
+	planned := target.plan != nil
+	if err := s.ensureQueue(r, &target); err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	if planned && !target.created {
+		// Another request created the queue first, maybe with another
+		// target: validate against the queue that exists.
+		if nt, err = taskCreateToNewTask(queue, body, s.Limits, target.hasBaseURL(), now); err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
 	}
 	t, err := s.Store.CreateTask(r.Context(), nt, now)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
+	setQueueResult(w, body.CreateQueue, target)
 	writeJSON(w, http.StatusCreated, taskOut(r, t))
 }
 
@@ -52,7 +145,7 @@ func (s *Server) handleTaskBatch(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, errf("batch exceeds %d tasks", maxBatchTasks))
 		return
 	}
-	q, err := s.Store.GetQueue(r.Context(), queue)
+	target, err := s.resolveEnqueueQueue(r, body.CreateQueue)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -62,16 +155,37 @@ func (s *Server) handleTaskBatch(w http.ResponseWriter, r *http.Request) {
 	results := make([]types.BatchResult, len(body.Tasks))
 	var newTasks []store.NewTask
 	var newIdx []int
-	for i, dto := range body.Tasks {
-		nt, err := taskCreateToNewTask(queue, dto, s.Limits, q.Target.BaseURL != "", now)
-		if err != nil {
-			results[i] = types.BatchResult{Index: i, Error: s.batchError(r, err)}
-			continue
+	validate := func() {
+		newTasks, newIdx = newTasks[:0], newIdx[:0]
+		for i, dto := range body.Tasks {
+			results[i] = types.BatchResult{}
+			if dto.CreateQueue != nil {
+				results[i] = types.BatchResult{Index: i, Error: s.batchError(r,
+					errf("create_queue goes on the batch, not on individual tasks"))}
+				continue
+			}
+			nt, err := taskCreateToNewTask(queue, dto, s.Limits, target.hasBaseURL(), now)
+			if err != nil {
+				results[i] = types.BatchResult{Index: i, Error: s.batchError(r, err)}
+				continue
+			}
+			newTasks = append(newTasks, nt)
+			newIdx = append(newIdx, i)
 		}
-		newTasks = append(newTasks, nt)
-		newIdx = append(newIdx, i)
 	}
+	validate()
 
+	if len(newTasks) > 0 {
+		// Only create the queue when at least one task will go into it.
+		planned := target.plan != nil
+		if err := s.ensureQueue(r, &target); err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
+		if planned && !target.created {
+			validate() // lost a create race: validate against the real queue
+		}
+	}
 	if len(newTasks) > 0 {
 		created, err := s.Store.CreateTasks(r.Context(), newTasks, now)
 		if err != nil {
@@ -88,6 +202,7 @@ func (s *Server) handleTaskBatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	setQueueResult(w, body.CreateQueue, target)
 	writeJSON(w, http.StatusOK, types.BatchResponse{Results: results})
 }
 

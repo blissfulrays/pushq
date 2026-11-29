@@ -129,10 +129,16 @@ type TaskCreate struct {
 	DelaySeconds           *float64          `json:"delay_seconds,omitempty"`
 	DispatchDeadlineSecond *float64          `json:"dispatch_deadline_seconds,omitempty"`
 	Retry                  *Retry            `json:"retry,omitempty"`
+	// CreateQueue creates the queue from this config when it doesn't exist.
+	// An existing queue is used as is: the config is never applied to it.
+	CreateQueue *QueuePut `json:"create_queue,omitempty" doc:"Create the queue from this config if it doesn't exist. An existing queue is used as is; this config is never applied to it."`
 }
 
 type TaskBatchCreate struct {
 	Tasks []TaskCreate `json:"tasks"`
+	// CreateQueue creates the queue from this config when it doesn't exist,
+	// as for a single task. Set it on the batch, not on items.
+	CreateQueue *QueuePut `json:"create_queue,omitempty" doc:"Create the queue from this config if it doesn't exist (only when at least one task is valid). An existing queue is used as is. Set it here, not on individual tasks."`
 }
 
 type TaskResponse struct {

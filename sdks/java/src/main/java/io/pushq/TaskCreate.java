@@ -67,6 +67,9 @@ public final class TaskCreate {
     @JsonProperty("retry")
     private final RetryConfig retry;
 
+    @JsonProperty("create_queue")
+    private final QueueConfig createQueue;
+
     private TaskCreate(Builder b) {
         this.taskId = b.taskId;
         this.url = b.url;
@@ -80,6 +83,7 @@ public final class TaskCreate {
         this.delaySeconds = b.delaySeconds;
         this.dispatchDeadlineSeconds = b.dispatchDeadlineSeconds;
         this.retry = b.retry;
+        this.createQueue = b.createQueue;
     }
 
     public static Builder builder() {
@@ -131,6 +135,10 @@ public final class TaskCreate {
         return retry;
     }
 
+    public QueueConfig getCreateQueue() {
+        return createQueue;
+    }
+
     public static final class Builder {
         private String taskId;
         private String url;
@@ -145,6 +153,7 @@ public final class TaskCreate {
         private Double delaySeconds;
         private Double dispatchDeadlineSeconds;
         private RetryConfig retry;
+        private QueueConfig createQueue;
 
         private Builder() {
         }
@@ -247,6 +256,18 @@ public final class TaskCreate {
         /** Per-task retry override (any subset of fields) of the queue's retry config. */
         public Builder retry(RetryConfig retry) {
             this.retry = retry;
+            return this;
+        }
+
+        /**
+         * Create the queue from this config if it doesn't exist yet. An
+         * existing queue is used unchanged: the config is never applied to it.
+         * An empty {@code new QueueConfig()} creates the queue with server
+         * defaults. For {@link Pushq#createTasks(String, java.util.List, QueueConfig)}
+         * pass the config there instead.
+         */
+        public Builder createQueue(QueueConfig createQueue) {
+            this.createQueue = createQueue;
             return this;
         }
 
