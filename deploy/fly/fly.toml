@@ -1,0 +1,31 @@
+# Deploy pushq to Fly.io. See deploy/fly/README.md.
+app = "pushq"            # change to a unique name
+primary_region = "iad"
+
+[build]
+  image = "ghcr.io/blissfulrays/pushq:latest"
+
+[env]
+  PUSHQ_DB = "sqlite:/data/pushq.db"
+
+[mounts]
+  source = "pushq_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # pushq dispatches tasks in the background, so keep one machine running.
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/readyz"
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

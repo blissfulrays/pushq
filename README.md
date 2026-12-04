@@ -34,6 +34,8 @@
 
 pushq turns "do this later" into an HTTP request that actually happens. You create a **queue** that points at your app and add **tasks** to it; pushq calls your endpoint for each task at the rate you allow, retries failures with backoff, and keeps the full history of every attempt. It follows Google Cloud Tasks' semantics, so it's also a drop-in way off GCP.
 
+<p align="center"><img src="images/demo.gif" alt="The pushq dashboard: a queue's live stats, its task list, and a task that failed with a 500 and succeeded on retry." width="900"></p>
+
 ## Quickstart
 
 Get an API key from the [console](https://console.pushqueue.dev/), then:
@@ -104,6 +106,7 @@ Every SDK includes the client and a `verify_signature` helper for receivers. [In
 Try the full queue locally, with no account and no auth:
 
 ```bash
+brew install blissfulrays/tap/pushq
 pushq dev   # SQLite in a temp file, fast timers, dashboard at http://localhost:8080
 ```
 
@@ -120,7 +123,23 @@ docker run -p 8080:8080 -v pushq-data:/data ghcr.io/blissfulrays/pushq serve --d
 go install github.com/blissfulrays/pushq/cmd/pushq@latest
 ```
 
-Point an SDK at your server with its base URL, for example `new Pushq({ baseUrl: "http://localhost:8080" })`. Guides: [install](https://pushqueue.dev/docs/self-hosting/install/) · [configuration](https://pushqueue.dev/docs/self-hosting/configuration/) · [deploy with SQLite or Postgres](https://pushqueue.dev/docs/self-hosting/deploy/) · [operations](https://pushqueue.dev/docs/self-hosting/operations/).
+Or deploy it in one click:
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/blissfulrays/pushq) &nbsp; [Fly.io →](deploy/fly/)
+
+Both run the Docker image with SQLite on a persistent disk and ask for an admin API key (`PUSHQ_API_KEYS=admin:pq_<random>`) up front, so nobody else can claim the server.
+
+Guides: [install](https://pushqueue.dev/docs/self-hosting/install/) · [configuration](https://pushqueue.dev/docs/self-hosting/configuration/) · [deploy with SQLite or Postgres](https://pushqueue.dev/docs/self-hosting/deploy/) · [operations](https://pushqueue.dev/docs/self-hosting/operations/).
+
+## Starters
+
+Background jobs on serverless, with no workers to keep alive: enqueue a task, and pushq calls a route in your app.
+
+| Starter | |
+| --- | --- |
+| [Next.js on Vercel](examples/nextjs-vercel/) | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/blissfulrays/pushq/tree/main/examples/nextjs-vercel&env=PUSHQ_API_KEY,PUSHQ_SIGNING_SECRET,APP_URL) |
+| [Cloudflare Workers](examples/cloudflare-workers/) | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/blissfulrays/pushq/tree/main/examples/cloudflare-workers) |
+| [Express receiver](examples/express-receiver/) · [FastAPI receiver](examples/fastapi-receiver/) | Verify signed deliveries |
 
 ## pushq vs Google Cloud Tasks
 

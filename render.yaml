@@ -1,0 +1,24 @@
+# One-click deploy to Render: https://render.com/deploy?repo=https://github.com/blissfulrays/pushq
+# Runs the published Docker image with SQLite on a persistent disk.
+services:
+  - type: web
+    name: pushq
+    runtime: image
+    image:
+      url: ghcr.io/blissfulrays/pushq:latest
+    plan: starter # persistent disks need a paid instance
+    healthCheckPath: /readyz
+    disk:
+      name: pushq-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: PUSHQ_DB
+        value: sqlite:/data/pushq.db
+      # Required: the server is public as soon as it deploys, and without a
+      # key anyone could complete first-time setup. Render asks for a value
+      # at deploy time. Format: admin:pq_<long random string>
+      - key: PUSHQ_API_KEYS
+        sync: false
