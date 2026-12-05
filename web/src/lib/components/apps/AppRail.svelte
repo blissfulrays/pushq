@@ -15,11 +15,12 @@
 	import AccountMenu from './AccountMenu.svelte';
 	import AppDialog from './AppDialog.svelte';
 	import RailTip from './RailTip.svelte';
+	import SupportMenu from './SupportMenu.svelte';
 
 	// The application switcher: one tile per application down the left edge,
 	// with an edge mark that slides to the one on screen. Queues, tasks and
 	// everything under them belong to the selected application. The foot of
-	// the rail links to the queues, the API docs and settings.
+	// the rail links to the queues, the API docs, settings and help and support.
 
 	let createOpen = $state(false);
 	const current = $derived(apps.current);
@@ -144,6 +145,7 @@
 				<RailTip>{l.label}</RailTip>
 			</div>
 		{/each}
+		<SupportMenu />
 		<div class="mt-2">
 			<AccountMenu />
 		</div>
