@@ -41,9 +41,20 @@ release:
   # don't show up as the project's "Latest release".
   prerelease: auto
 
-# Uncomment once a homebrew tap repo exists:
-# brews:
-#   - repository: { owner: blissfulrays, name: homebrew-tap }
-#     homepage: https://github.com/blissfulrays/pushq
-#     description: Self-hosted HTTP push task queue (open-source Cloud Tasks alternative)
-#     license: MIT
+# Homebrew: `brew install blissfulrays/tap/pushq`. The formula is pushed to
+# github.com/blissfulrays/homebrew-tap, which needs a token with write access
+# to that repo (HOMEBREW_TAP_TOKEN secret). Without it the upload is skipped.
+# Prereleases are never published to the tap.
+brews:
+  - name: pushq
+    repository:
+      owner: blissfulrays
+      name: homebrew-tap
+      token: '{{ envOrDefault "HOMEBREW_TAP_TOKEN" "" }}'
+    directory: Formula
+    homepage: https://pushqueue.dev
+    description: Self-hosted HTTP push task queue (open-source Cloud Tasks alternative)
+    license: MIT
+    skip_upload: '{{ if eq (envOrDefault "HOMEBREW_TAP_TOKEN" "") "" }}true{{ else }}auto{{ end }}'
+    test: |
+      assert_match version.to_s, shell_output("#{bin}/pushq version")

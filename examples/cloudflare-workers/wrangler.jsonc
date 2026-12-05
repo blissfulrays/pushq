@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pushq-cloudflare-workers",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "vars": {
+    // This Worker's public URL, where pushq delivers tasks. Leave empty to use
+    // the URL each enqueue request arrived on.
+    "APP_URL": ""
+  }
+  // Secrets (not in this file): PUSHQ_API_KEY and PUSHQ_SIGNING_SECRET.
+  //   npx wrangler secret put PUSHQ_API_KEY
+  //   npx wrangler secret put PUSHQ_SIGNING_SECRET
+}
