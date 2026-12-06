@@ -77,6 +77,7 @@ func (s *Server) Router() http.Handler {
 		r.Get("/auth/email-verification", s.handleVerifyPending)
 		r.Post("/auth/email-verification", s.handleVerifyEmail)
 		r.Get("/auth/workos/callback", s.handleWorkOSCallback)
+		r.Get("/auth/workos/invite", s.handleWorkOSInvite)
 		r.Post("/auth/invites/{token}:accept", s.handleInviteAccept)
 
 		r.With(s.require(auth.PermRead)).Get("/version", s.handleVersion)

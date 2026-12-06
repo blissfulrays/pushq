@@ -139,6 +139,9 @@ var routeDocs = map[string]opDoc{
 		Query: []queryParam{{Name: "provider", Doc: "Sign-in provider.", Enum: []string{"github"}},
 			{Name: "next", Doc: "Dashboard path to return to afterwards."}},
 		Description: "Browser navigation: redirects to GitHub's consent screen."},
+	"GET /v1/auth/workos/invite": {Tag: "Sign-in", Summary: "Accept a team invitation (SaaS)", Access: accessPublic, Redirect: true,
+		Query:       []queryParam{{Name: "invitation_token", Doc: "Token from the invitation email link."}},
+		Description: "Browser navigation from the invitation email: redirects to WorkOS to sign in and accept, which returns to /v1/auth/workos/callback."},
 	"GET /v1/auth/workos/callback": {Tag: "Sign-in", Summary: "Where GitHub sign-in returns (SaaS)", Access: accessPublic, Redirect: true,
 		Description: "Browser navigation from WorkOS. Redirects into the dashboard, to /login?verify=1 when email verification is needed, or to /login?error=… on failure."},
 

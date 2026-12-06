@@ -63,6 +63,25 @@ func (c *Client) AuthorizeURL(redirectURI, state, provider string) string {
 	return c.base() + "/user_management/authorize?" + q.Encode()
 }
 
+// ProviderAuthKit sends the browser to WorkOS's hosted AuthKit pages.
+const ProviderAuthKit = "authkit"
+
+// InvitationURL starts accepting an invitation on AuthKit: the invitee signs
+// in or signs up there (email code or GitHub), WorkOS redeems invitationToken,
+// adding them to the invitation's organization, then redirects back to
+// redirectURI with ?code=…&state=…, like AuthorizeURL.
+func (c *Client) InvitationURL(redirectURI, state, invitationToken string) string {
+	q := url.Values{
+		"client_id":        {c.ClientID},
+		"redirect_uri":     {redirectURI},
+		"response_type":    {"code"},
+		"provider":         {ProviderAuthKit},
+		"state":            {state},
+		"invitation_token": {invitationToken},
+	}
+	return c.base() + "/user_management/authorize?" + q.Encode()
+}
+
 // Error is a WorkOS API error.
 type Error struct {
 	Status      int

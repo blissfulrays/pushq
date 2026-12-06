@@ -17,13 +17,17 @@ import (
 	"github.com/blissfulrays/pushq/internal/workos"
 )
 
-// SaaS mode sign-in, on pushq's own sign-in page (no WorkOS-hosted pages):
+// SaaS mode sign-in, on pushq's own sign-in page (WorkOS-hosted pages only to
+// accept invitations):
 //
 //   - Email code: POST /v1/auth/email-code sends a 6-digit code, and
 //     POST /v1/auth/email-code:verify signs in with it. New emails get an
 //     account, so this is sign-up too.
 //   - GitHub: /v1/auth/workos/login?provider=github redirects to GitHub's
 //     consent screen; WorkOS returns to /v1/auth/workos/callback.
+//   - Invitations: the link in WorkOS's invitation email opens
+//     /v1/auth/workos/invite, which starts an AuthKit sign-in that redeems the
+//     invitation and returns to the same callback.
 //
 // Enabled when WORKOS_CLIENT_ID and WORKOS_API_KEY are set.
 
@@ -160,13 +164,22 @@ func (s *Server) handleWorkOSLogin(w http.ResponseWriter, r *http.Request) {
 		loginError(w, r, "Unknown sign-in option.")
 		return
 	}
-	b := make([]byte, 24)
-	if _, err := rand.Read(b); err != nil {
+	state, err := startWorkOSSignIn(w, r, safeNext(r.URL.Query().Get("next")))
+	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
+	http.Redirect(w, r, s.WorkOS.AuthorizeURL(s.workosRedirectURI(r), state, provider), http.StatusFound)
+}
+
+// startWorkOSSignIn sets the state cookie the callback checks and returns the
+// state to send to WorkOS. next is where the callback lands afterwards.
+func startWorkOSSignIn(w http.ResponseWriter, r *http.Request, next string) (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
 	state := base64.RawURLEncoding.EncodeToString(b)
-	next := safeNext(r.URL.Query().Get("next"))
 	// SameSite=Lax (not Strict): the callback is a top-level navigation coming
 	// from GitHub/WorkOS, and a Strict cookie wouldn't be sent on it.
 	http.SetCookie(w, &http.Cookie{
@@ -174,7 +187,46 @@ func (s *Server) handleWorkOSLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge: int((10 * time.Minute).Seconds()), HttpOnly: true, Secure: secureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
-	http.Redirect(w, r, s.WorkOS.AuthorizeURL(s.workosRedirectURI(r), state, provider), http.StatusFound)
+	return state, nil
+}
+
+// --- invitations (accepted on AuthKit) ---
+
+// handleWorkOSInvite is the "User invitation URL" set under Redirects in the
+// WorkOS dashboard, so the link in WorkOS's invitation email lands here with
+// ?invitation_token=…. pushq starts the sign-in itself, like GitHub sign-in:
+// it sets the state cookie and sends the callback URL for the domain the
+// request came in on, so WorkOS returns to this deployment, not to a fixed
+// URL, and the callback can verify the state.
+func (s *Server) handleWorkOSInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.saas() {
+		writeProblem(w, r, http.StatusNotFound, CodeNotFound, "WorkOS sign-in is not configured")
+		return
+	}
+	token := r.URL.Query().Get("invitation_token")
+	if !validInvitationToken(token) {
+		loginError(w, r, "This invitation link is incomplete. Open it again from the invitation email.")
+		return
+	}
+	state, err := startWorkOSSignIn(w, r, "/")
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	http.Redirect(w, r, s.WorkOS.InvitationURL(s.workosRedirectURI(r), state, token), http.StatusFound)
+}
+
+// validInvitationToken accepts WorkOS's URL-safe tokens and nothing else.
+func validInvitationToken(t string) bool {
+	if t == "" || len(t) > 256 {
+		return false
+	}
+	for _, c := range t {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleWorkOSCallback(w http.ResponseWriter, r *http.Request) {

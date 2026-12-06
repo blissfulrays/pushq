@@ -405,3 +405,69 @@ func TestSaaSGitHubWithoutEmailVerification(t *testing.T) {
 	}
 	c.must("POST", "/v1/teams", map[string]any{"name": "GH"}, 201)
 }
+
+// The link in WorkOS's invitation email opens /v1/auth/workos/invite. pushq
+// starts the AuthKit sign-in itself, with the callback URL of the domain the
+// request came in on (no hard-coded base URL) and its own state, so the
+// callback accepts the result and the invitee lands in the team.
+func TestSaaSInvitationLink(t *testing.T) {
+	e := newSaaSServer(t)
+	_, code := e.fake.addUser("alice@acme.test", "Alice")
+	alice := e.signIn(t, code)
+	alice.must("POST", "/v1/teams", map[string]any{"name": "Acme"}, 201)
+	alice.must("POST", "/v1/invites", map[string]any{"email": "dave@acme.test", "role": "viewer"}, 201)
+
+	dave := newClient(t, e.base)
+	dave.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := dave.http.Get(e.base + "/v1/auth/workos/invite?invitation_token=inv_Tok-123_abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc.String(), e.fake.URL+"/user_management/authorize") {
+		t.Fatalf("invite redirect: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	q := loc.Query()
+	if q.Get("provider") != "authkit" || q.Get("invitation_token") != "inv_Tok-123_abc" || q.Get("client_id") != "client_test" {
+		t.Fatalf("authorize URL: %s", loc)
+	}
+	if want := e.base + "/v1/auth/workos/callback"; q.Get("redirect_uri") != want {
+		t.Fatalf("redirect_uri = %q, want %q (from the request's host)", q.Get("redirect_uri"), want)
+	}
+	if q.Get("state") == "" {
+		t.Fatal("no state")
+	}
+
+	// Dave signs up on AuthKit; WorkOS redeems the invitation and returns.
+	daveID, code := e.fake.addUser("dave@acme.test", "Dave")
+	e.fake.acceptInvite("dave@acme.test", daveID)
+	resp, err = dave.http.Get(e.base + "/v1/auth/workos/callback?code=" + url.QueryEscape(code) + "&state=" + url.QueryEscape(q.Get("state")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("Location"); resp.StatusCode != http.StatusFound || got != "/" {
+		t.Fatalf("callback: %d -> %q", resp.StatusCode, got)
+	}
+	dave.http.CheckRedirect = nil
+	s := dave.must("GET", "/v1/auth/session", nil, 200)
+	if s["team"].(map[string]any)["name"] != "Acme" || s["role"] != "viewer" {
+		t.Fatalf("invited user's session = %v", s)
+	}
+
+	// A missing or mangled token goes back to the sign-in page with a message.
+	for _, tok := range []string{"", "a%20b", "x%22%3E%3Cscript%3E"} {
+		resp, _ := newNoFollow(t, e.base).Get(e.base + "/v1/auth/workos/invite?invitation_token=" + tok)
+		if got := resp.Header.Get("Location"); !strings.HasPrefix(got, "/login?error=") {
+			t.Fatalf("token %q -> %d %q", tok, resp.StatusCode, got)
+		}
+		resp.Body.Close()
+	}
+}
+
+func newNoFollow(t *testing.T, base string) *http.Client {
+	c := newClient(t, base)
+	c.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c.http
+}
