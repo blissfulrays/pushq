@@ -123,6 +123,20 @@ docker run -p 8080:8080 -v pushq-data:/data ghcr.io/blissfulrays/pushq serve --d
 go install github.com/blissfulrays/pushq/cmd/pushq@latest
 ```
 
+A self-hosted server (and `pushq dev`) listens on `http://localhost:8080` by default. Point the SDK at it with the base URL; the SDKs only use the hosted API when you don't pass one:
+
+```ts
+const pq = new Pushq({ baseUrl: "http://localhost:8080", apiKey: process.env.PUSHQ_API_KEY });
+```
+
+| SDK | Base URL for a local server |
+| --- | --- |
+| TypeScript | `new Pushq({ baseUrl: "http://localhost:8080", apiKey })` |
+| Python | `Pushq("http://localhost:8080", api_key=...)` |
+| Go | `pushq.New("http://localhost:8080", apiKey)` |
+| Java | `Pushq.builder().baseUrl("http://localhost:8080")` |
+| .NET | `new PushqClient("http://localhost:8080", apiKey: ...)` |
+
 Or deploy it in one click:
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/blissfulrays/pushq) &nbsp; [Fly.io →](deploy/fly/)
