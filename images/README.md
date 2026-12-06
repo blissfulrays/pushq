@@ -12,7 +12,7 @@ renders identically everywhere and carries no font license.
 | `wordmark-dark.svg` / `wordmark-dark.png` | Icon + "pushq" for dark backgrounds |
 | `logo-512.png`, `logo-256.png`, `logo-128.png` | App/avatar icons; 128 px is NuGet's package icon size |
 | `logo-dark-512.png` | Dark-background avatar |
-| `social-preview.png` | GitHub social preview (1280×640): repo Settings → General → Social preview |
+| `social-preview.png` | GitHub social preview (1280×640, dark, from the "pushq hero images" Claude Design canvas): repo Settings → General → Social preview |
 
 Colors: ink `#18181b`, paper `#fafafa` (the dashboard's primary colors).
 
