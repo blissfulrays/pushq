@@ -71,6 +71,9 @@ type QueueResponse struct {
 	PurgedAt        *time.Time         `json:"purged_at,omitempty"`
 	CreatedAt       time.Time          `json:"created_at"`
 	UpdatedAt       time.Time          `json:"updated_at"`
+	// TaskCount is the queue's unfinished tasks (pending, scheduled or
+	// running); listings include it only with task_counts=true.
+	TaskCount *int64 `json:"task_count,omitempty"`
 }
 
 type RateLimitsResponse struct {
@@ -97,6 +100,14 @@ type TargetResponse struct {
 type QueueList struct {
 	Queues        []QueueResponse `json:"queues"`
 	NextPageToken string          `json:"next_page_token,omitempty"`
+}
+
+// QueueCounts is how many queues are in each run state.
+type QueueCounts struct {
+	Total    int64 `json:"total"`
+	Running  int64 `json:"running"`
+	Paused   int64 `json:"paused"`
+	Disabled int64 `json:"disabled"`
 }
 
 type QueueStatsResponse struct {

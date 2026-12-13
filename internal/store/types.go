@@ -126,6 +126,9 @@ type Queue struct {
 	ConfigVersion   int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	// TaskCount is the number of unfinished tasks (pending, scheduled or
+	// running), set only by ListQueues with TaskCounts.
+	TaskCount *int64
 }
 
 // QueueUpsert is the full desired configuration for PUT semantics. State is
@@ -242,9 +245,20 @@ const (
 type ListQueuesOpts struct {
 	NamePrefix string
 	// RootOnly skips namespaced names ("<ns>:name").
-	RootOnly  bool
+	RootOnly bool
+	// State, when set, lists only queues in that run state.
+	State     QueueState
 	PageSize  int
 	PageToken string
+	// TaskCounts fills Queue.TaskCount.
+	TaskCounts bool
+}
+
+// QueueStateCounts is how many queues are in each run state.
+type QueueStateCounts struct {
+	Running  int64
+	Paused   int64
+	Disabled int64
 }
 
 type ListTasksOpts struct {

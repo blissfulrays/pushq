@@ -111,6 +111,21 @@ func (s *Server) handleQueueList(w http.ResponseWriter, r *http.Request) {
 		}
 		opts.PageSize = n
 	}
+	switch st := store.QueueState(r.URL.Query().Get("state")); st {
+	case "", store.QueueRunning, store.QueuePaused, store.QueueDisabled:
+		opts.State = st
+	default:
+		s.writeErr(w, r, errf("state must be running, paused, or disabled"))
+		return
+	}
+	switch r.URL.Query().Get("task_counts") {
+	case "", "false":
+	case "true":
+		opts.TaskCounts = true
+	default:
+		s.writeErr(w, r, errf("task_counts must be true or false"))
+		return
+	}
 	queues, next, err := s.Store.ListQueues(r.Context(), opts)
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -121,6 +136,23 @@ func (s *Server) handleQueueList(w http.ResponseWriter, r *http.Request) {
 		out.Queues = append(out.Queues, queueOut(r, q))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleQueueCount(w http.ResponseWriter, r *http.Request) {
+	c, err := s.Store.CountQueues(r.Context(), store.ListQueuesOpts{
+		NamePrefix: teamPrefix(r) + r.URL.Query().Get("name_prefix"),
+		RootOnly:   rootOnly(r),
+	})
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, types.QueueCounts{
+		Total:    c.Running + c.Paused + c.Disabled,
+		Running:  c.Running,
+		Paused:   c.Paused,
+		Disabled: c.Disabled,
+	})
 }
 
 func (s *Server) handleQueueDelete(w http.ResponseWriter, r *http.Request) {

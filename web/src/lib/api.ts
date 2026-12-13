@@ -64,6 +64,15 @@ export interface Queue {
 	purged_at?: string;
 	created_at?: string;
 	updated_at?: string;
+	/** Unfinished (pending, scheduled or running) tasks; only with taskCounts. */
+	task_count?: number;
+}
+
+export interface QueueCounts {
+	total: number;
+	running: number;
+	paused: number;
+	disabled: number;
 }
 
 export interface QueueList {
@@ -290,14 +299,26 @@ export const accountsApi = {
 };
 
 export const api = {
-	listQueues: (opts: { namePrefix?: string; pageSize?: number; pageToken?: string } = {}) =>
+	listQueues: (
+		opts: {
+			namePrefix?: string;
+			state?: QueueState;
+			taskCounts?: boolean;
+			pageSize?: number;
+			pageToken?: string;
+		} = {}
+	) =>
 		request<QueueList>(
 			`/v1/queues${qs({
 				name_prefix: opts.namePrefix,
+				state: opts.state,
+				task_counts: opts.taskCounts ? 'true' : undefined,
 				page_size: opts.pageSize ?? 100,
 				page_token: opts.pageToken
 			})}`
 		),
+	countQueues: (namePrefix?: string) =>
+		request<QueueCounts>(`/v1/queues:count${qs({ name_prefix: namePrefix })}`),
 
 	getQueue: (queue: string) => request<Queue>(`/v1/queues/${enc(queue)}`),
 

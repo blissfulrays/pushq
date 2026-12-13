@@ -177,6 +177,79 @@ func Run(t *testing.T, factory Factory) {
 		}
 	})
 
+	t.Run("ListQueuesStateAndTaskCounts", func(t *testing.T) {
+		s := factory(t)
+		a := mustQueue(t, s, "a")
+		mustQueue(t, s, "b")
+		mustQueue(t, s, "c")
+		mustQueue(t, s, "other")
+		if _, err := s.SetQueueState(ctx, "b", store.QueuePaused, t0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetQueueState(ctx, "c", store.QueueDisabled, t0); err != nil {
+			t.Fatal(err)
+		}
+		// a: one due, one scheduled, one running, one finished, two purged.
+		mustTask(t, s, newTask("a", "purged-1", t0), t0)
+		mustTask(t, s, newTask("a", "purged-2", t0), t0)
+		if _, err := s.PurgeQueue(ctx, "a", t0); err != nil {
+			t.Fatal(err)
+		}
+		later := t0.Add(time.Minute)
+		mustTask(t, s, newTask("a", "done", later), later)
+		a, _ = s.GetQueue(ctx, "a")
+		done := claimAll(t, s, a, 1, later, "tok")
+		if len(done) != 1 {
+			t.Fatalf("claimed %d", len(done))
+		}
+		if ok, _ := s.FinishAttempt(ctx, later, done[0].PK, "tok",
+			store.Attempt{TaskPK: done[0].PK, QueueID: a.ID, Number: 1, DispatchTime: later},
+			store.OutcomeSucceeded, time.Time{}); !ok {
+			t.Fatal("finish failed")
+		}
+		mustTask(t, s, newTask("a", "due", later), later)
+		mustTask(t, s, newTask("a", "future", later.Add(time.Hour)), later)
+		mustTask(t, s, newTask("a", "running", later), later)
+		if n := len(claimAll(t, s, a, 1, later.Add(time.Second), "tok2")); n != 1 {
+			t.Fatalf("claimed %d", n)
+		}
+
+		qs, _, err := s.ListQueues(ctx, store.ListQueuesOpts{TaskCounts: true})
+		if err != nil || len(qs) != 4 {
+			t.Fatalf("list: n=%d err=%v", len(qs), err)
+		}
+		for _, q := range qs {
+			want := int64(0)
+			if q.Name == "a" {
+				want = 3
+			}
+			if q.TaskCount == nil || *q.TaskCount != want {
+				t.Errorf("%s task count = %v, want %d", q.Name, q.TaskCount, want)
+			}
+		}
+		if qs, _, _ := s.ListQueues(ctx, store.ListQueuesOpts{}); qs[0].TaskCount != nil {
+			t.Error("task count set without TaskCounts")
+		}
+
+		qs, _, err = s.ListQueues(ctx, store.ListQueuesOpts{State: store.QueuePaused})
+		if err != nil || len(qs) != 1 || qs[0].Name != "b" {
+			t.Fatalf("paused list: %v err=%v", qs, err)
+		}
+		qs, _, err = s.ListQueues(ctx, store.ListQueuesOpts{State: store.QueueRunning, NamePrefix: "o"})
+		if err != nil || len(qs) != 1 || qs[0].Name != "other" {
+			t.Fatalf("running+prefix list: %v err=%v", qs, err)
+		}
+
+		c, err := s.CountQueues(ctx, store.ListQueuesOpts{})
+		if err != nil || c != (store.QueueStateCounts{Running: 2, Paused: 1, Disabled: 1}) {
+			t.Fatalf("counts: %+v err=%v", c, err)
+		}
+		c, err = s.CountQueues(ctx, store.ListQueuesOpts{NamePrefix: "b"})
+		if err != nil || c != (store.QueueStateCounts{Paused: 1}) {
+			t.Fatalf("prefix counts: %+v err=%v", c, err)
+		}
+	})
+
 	t.Run("TaskDedup", func(t *testing.T) {
 		s := factory(t)
 		mustQueue(t, s, "q1")

@@ -44,9 +44,10 @@ type opDoc struct {
 }
 
 var (
-	pageSize  = queryParam{Name: "page_size", Doc: "Items per page.", Integer: true}
-	pageToken = queryParam{Name: "page_token", Doc: "`next_page_token` from the previous page."}
-	taskView  = queryParam{Name: "view", Doc: "`full` includes headers and body.", Enum: []string{"basic", "full"}}
+	namePrefix = queryParam{Name: "name_prefix", Doc: "Only names starting with this; `user/` lists a folder."}
+	pageSize   = queryParam{Name: "page_size", Doc: "Items per page.", Integer: true}
+	pageToken  = queryParam{Name: "page_token", Doc: "`next_page_token` from the previous page."}
+	taskView   = queryParam{Name: "view", Doc: "`full` includes headers and body.", Enum: []string{"basic", "full"}}
 )
 
 var routeDocs = map[string]opDoc{
@@ -79,7 +80,13 @@ var routeDocs = map[string]opDoc{
 		Description: "Only the fields you send change. Can also set `state` (including `disabled`)."},
 	"DELETE /v1/queues/{queue}": {Tag: "Queues", Summary: "Delete a queue and all its tasks", Access: accessDeleteQueue},
 	"GET /v1/queues": {Tag: "Queues", Summary: "List queues", Access: accessList, Response: types.QueueList{},
-		Query: []queryParam{{Name: "name_prefix", Doc: "Only names starting with this; `user/` lists a folder."}, pageSize, pageToken}},
+		Query: []queryParam{namePrefix,
+			{Name: "state", Doc: "Only queues in this run state.", Enum: []string{"running", "paused", "disabled"}},
+			{Name: "task_counts", Doc: "`true` adds each queue's `task_count`: its unfinished (pending, scheduled or running) tasks.",
+				Enum: []string{"true", "false"}},
+			pageSize, pageToken}},
+	"GET /v1/queues:count": {Tag: "Queues", Summary: "Count queues by run state", Access: accessList,
+		Response: types.QueueCounts{}, Query: []queryParam{namePrefix}},
 	"POST /v1/queues/{queue}:pause": {Tag: "Queues", Summary: "Pause dispatching", Access: accessWrite, Response: types.QueueResponse{},
 		Description: "Tasks are still accepted; nothing is delivered until resumed."},
 	"POST /v1/queues/{queue}:resume": {Tag: "Queues", Summary: "Resume dispatching", Access: accessWrite, Response: types.QueueResponse{}},
