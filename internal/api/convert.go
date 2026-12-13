@@ -294,6 +294,7 @@ func queueToResponse(q store.Queue) types.QueueResponse {
 		PurgedAt:        q.PurgedAt,
 		CreatedAt:       q.CreatedAt,
 		UpdatedAt:       q.UpdatedAt,
+		TaskCount:       q.TaskCount,
 	}
 }
 

@@ -35,6 +35,9 @@ type Store interface {
 	GetQueue(ctx context.Context, name string) (Queue, error)
 	GetQueuesByID(ctx context.Context, ids []int64) ([]Queue, error)
 	ListQueues(ctx context.Context, opts ListQueuesOpts) ([]Queue, string, error)
+	// CountQueues counts queues by run state; NamePrefix and RootOnly apply,
+	// paging, State and TaskCounts do not.
+	CountQueues(ctx context.Context, opts ListQueuesOpts) (QueueStateCounts, error)
 	DeleteQueue(ctx context.Context, name string) error
 	// SetQueueState is used by pause/resume; disabled is set via PatchQueue.
 	SetQueueState(ctx context.Context, name string, state QueueState, now time.Time) (Queue, error)

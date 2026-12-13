@@ -105,6 +105,7 @@ func (s *Server) Router() http.Handler {
 			read.Get("/queues/{queue}/tasks/{taskID}/attempts", s.handleAttemptsList)
 
 			r.With(s.require(auth.PermList)).Get("/queues", s.handleQueueList)
+			r.With(s.require(auth.PermList)).Get("/queues:count", s.handleQueueCount)
 			r.With(s.require(auth.PermDeleteQueue)).Delete("/queues/{queue}", s.handleQueueDelete)
 		})
 

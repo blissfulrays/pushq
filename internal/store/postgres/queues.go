@@ -362,6 +362,10 @@ func (s *Store) ListQueues(ctx context.Context, opts store.ListQueuesOpts) ([]st
 	if opts.RootOnly {
 		query += ` AND name NOT LIKE '%:%'`
 	}
+	if opts.State != "" {
+		args = append(args, string(opts.State))
+		query += fmt.Sprintf(` AND state = $%d`, len(args))
+	}
 	query += fmt.Sprintf(` ORDER BY name LIMIT $%d`, len(args)+1)
 	args = append(args, size+1)
 
@@ -386,7 +390,84 @@ func (s *Store) ListQueues(ctx context.Context, opts store.ListQueuesOpts) ([]st
 		out = out[:size]
 		next = base64.RawURLEncoding.EncodeToString([]byte(out[len(out)-1].Name))
 	}
+	if opts.TaskCounts && len(out) > 0 {
+		if err := s.fillTaskCounts(ctx, out); err != nil {
+			return nil, "", err
+		}
+	}
 	return out, next, nil
+}
+
+// fillTaskCounts sets TaskCount on each queue: its unfinished tasks (pending,
+// scheduled or running), leaving out those a purge has hidden.
+func (s *Store) fillTaskCounts(ctx context.Context, qs []store.Queue) error {
+	marks := make([]string, len(qs))
+	args := make([]any, len(qs))
+	for i, q := range qs {
+		marks[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = q.ID
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT t.queue_id, COUNT(*) FROM tasks t
+		JOIN queues q ON q.id = t.queue_id
+		WHERE t.queue_id IN (`+strings.Join(marks, ",")+`)
+		AND t.state IN ('pending','leased')
+		AND (q.purged_at IS NULL OR t.created_at > q.purged_at)
+		GROUP BY t.queue_id`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	counts := make(map[int64]int64, len(qs))
+	for rows.Next() {
+		var id, n int64
+		if err := rows.Scan(&id, &n); err != nil {
+			return err
+		}
+		counts[id] = n
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range qs {
+		n := counts[qs[i].ID]
+		qs[i].TaskCount = &n
+	}
+	return nil
+}
+
+func (s *Store) CountQueues(ctx context.Context, opts store.ListQueuesOpts) (store.QueueStateCounts, error) {
+	query := `SELECT state, COUNT(*) FROM queues WHERE 1=1`
+	var args []any
+	if opts.NamePrefix != "" {
+		query += ` AND name LIKE $1 ESCAPE '\'`
+		args = append(args, escapeLike(opts.NamePrefix)+"%")
+	}
+	if opts.RootOnly {
+		query += ` AND name NOT LIKE '%:%'`
+	}
+	query += ` GROUP BY state`
+	var out store.QueueStateCounts
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state string
+		var n int64
+		if err := rows.Scan(&state, &n); err != nil {
+			return out, err
+		}
+		switch store.QueueState(state) {
+		case store.QueueRunning:
+			out.Running = n
+		case store.QueuePaused:
+			out.Paused = n
+		case store.QueueDisabled:
+			out.Disabled = n
+		}
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) DeleteQueue(ctx context.Context, name string) error {

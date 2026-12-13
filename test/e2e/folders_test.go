@@ -60,6 +60,26 @@ func TestFolderQueueNames(t *testing.T) {
 		t.Errorf("user/ listing = %v", names)
 	}
 
+	// State filter, task counts and per-state counts.
+	h.mustDo("POST", "/v1/queues/"+url.PathEscape("user/tiktok/eu")+":pause", nil, 200)
+	paused := h.mustDo("GET", "/v1/queues?state=paused&name_prefix="+url.QueryEscape("user/"), nil, 200)["queues"].([]any)
+	if len(paused) != 1 || paused[0].(map[string]any)["name"] != "user/tiktok/eu" {
+		t.Errorf("paused listing = %v", paused)
+	}
+	h.mustDo("GET", "/v1/queues?state=bogus", nil, 400)
+	h.mustDo("GET", "/v1/queues?task_counts=yes", nil, 400)
+	counted := h.mustDo("GET", "/v1/queues?task_counts=true&name_prefix="+url.QueryEscape("user/instagram"), nil, 200)["queues"].([]any)
+	if tc := counted[0].(map[string]any)["task_count"]; tc != float64(1) { // the scheduled batch task
+		t.Errorf("task_count = %v, want 1", tc)
+	}
+	if _, ok := list["queues"].([]any)[0].(map[string]any)["task_count"]; ok {
+		t.Error("task_count present without task_counts=true")
+	}
+	c := h.mustDo("GET", "/v1/queues:count?name_prefix="+url.QueryEscape("user/"), nil, 200)
+	if c["total"] != float64(2) || c["running"] != float64(1) || c["paused"] != float64(1) || c["disabled"] != float64(0) {
+		t.Errorf("counts = %v", c)
+	}
+
 	// The DLQ may live in a folder too.
 	h.upsertQueue(url.PathEscape("user/instagram-dlq"), nil)
 	h.mustDo("PATCH", qp, map[string]any{"dead_letter_queue": "user/instagram-dlq"}, 200)

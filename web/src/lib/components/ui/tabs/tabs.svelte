@@ -8,7 +8,8 @@
 		class: className = ''
 	}: {
 		value: string;
-		options: { value: string; label: string }[];
+		/** count, when given, shows beside the label (e.g. rows in that tab). */
+		options: { value: string; label: string; count?: number }[];
 		onValueChange?: (value: string) => void;
 		class?: string;
 	} = $props();
@@ -35,6 +36,9 @@
 			onclick={() => onValueChange?.(option.value)}
 		>
 			{option.label}
+			{#if option.count != null}
+				<span class="ml-1.5 text-xs tabular-nums text-muted-foreground">{option.count.toLocaleString()}</span>
+			{/if}
 		</button>
 	{/each}
 </div>

@@ -49,6 +49,8 @@ export interface FolderRow {
 	queues: number;
 	paused: number;
 	disabled: number;
+	/** Unfinished tasks across its queues (0 when counts weren't fetched). */
+	tasks: number;
 }
 
 export interface QueueRow {
@@ -80,10 +82,11 @@ export function groupByFolder(queues: Queue[], folder: string): Row[] {
 		const path = prefix + label;
 		let f = folders.get(path);
 		if (!f) {
-			f = { kind: 'folder', path, label, queues: 0, paused: 0, disabled: 0 };
+			f = { kind: 'folder', path, label, queues: 0, paused: 0, disabled: 0, tasks: 0 };
 			folders.set(path, f);
 		}
 		f.queues++;
+		f.tasks += q.task_count ?? 0;
 		if (q.state === 'paused') f.paused++;
 		if (q.state === 'disabled') f.disabled++;
 	}

@@ -2,11 +2,12 @@
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
 	import { page } from '$app/state';
-	import { api, ApiError, errorMessage, type Queue } from '$lib/api';
+	import { api, ApiError, errorMessage, type Queue, type QueueCounts, type QueueState } from '$lib/api';
 	import { auth } from '$lib/auth.svelte';
 	import { folderHref, groupByFolder, queueHref, type FolderRow, type Row } from '$lib/folders';
 	import { Button, buttonVariants } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
+	import Tabs from '$lib/components/ui/tabs/tabs.svelte';
 	import * as Card from '$lib/components/ui/card';
 	import DataTable from '$lib/components/data-table/DataTable.svelte';
 	import type { Column } from '$lib/components/data-table/features';
@@ -21,6 +22,7 @@
 	import Pager from '$lib/components/Pager.svelte';
 	import { paginate, storedPageSize } from '$lib/pagination';
 	import { cn } from '$lib/utils';
+	import { num } from '$lib/format';
 
 	/** Upper bound on queues fetched for one folder view (pages of 1000). */
 	const MAX_QUEUES = 5000;
@@ -30,7 +32,24 @@
 		(page.url.searchParams.get('folder') ?? '').replace(/^\/+|\/+$/g, '')
 	);
 
+	// Run-state tab; it lives in the URL so it survives a reload and the way
+	// back from a queue. Anything unknown falls back to all.
+	const STATES: QueueState[] = ['running', 'paused', 'disabled'];
+	const stateFilter = $derived.by((): QueueState | '' => {
+		const v = page.url.searchParams.get('state') as QueueState | null;
+		return v && STATES.includes(v) ? v : '';
+	});
+
+	function setStateFilter(value: string) {
+		const params = new URLSearchParams(page.url.searchParams);
+		if (value) params.set('state', value);
+		else params.delete('state');
+		const q = params.toString();
+		goto(q ? `?${q}` : `${base}/`, { keepFocus: true, noScroll: true });
+	}
+
 	let filter = $state('');
+	let counts = $state<QueueCounts | null>(null);
 	let pageNum = $state(1);
 	let pageSize = $state(storedPageSize('queues', 50));
 	let queues = $state<Queue[] | null>(null);
@@ -44,18 +63,27 @@
 	// only the latest request may write state.
 	let seq = 0;
 
-	async function load(namePrefix: string) {
+	async function load(namePrefix: string, state: QueueState | '') {
 		const mine = ++seq;
 		try {
+			const countsReq = api.countQueues(namePrefix);
 			const all: Queue[] = [];
 			let token: string | undefined;
 			do {
-				const res = await api.listQueues({ namePrefix, pageSize: 1000, pageToken: token });
+				const res = await api.listQueues({
+					namePrefix,
+					state: state || undefined,
+					taskCounts: true,
+					pageSize: 1000,
+					pageToken: token
+				});
 				all.push(...(res.queues ?? []));
 				token = res.next_page_token || undefined;
 			} while (token && all.length < MAX_QUEUES);
+			const c = await countsReq;
 			if (mine !== seq) return;
 			queues = all;
+			counts = c;
 			truncated = !!token;
 			forbidden = false;
 			error = null;
@@ -78,6 +106,7 @@
 			if (lastView !== undefined) {
 				filter = '';
 				queues = null;
+				counts = null;
 				pageNum = 1;
 			}
 			lastView = view;
@@ -86,9 +115,17 @@
 
 	const folderPrefix = $derived(folder ? folder + '/' : '');
 	const searching = $derived(filter.trim() !== '');
-	// Nothing anywhere yet (not just an empty folder or search): show
+	// Nothing anywhere yet (not just an empty folder, search or tab): show
 	// onboarding instead of an empty table.
-	const firstRun = $derived(queues !== null && queues.length === 0 && !searching && !folder);
+	const firstRun = $derived(
+		queues !== null && queues.length === 0 && !searching && !folder && !stateFilter
+	);
+	const stateTabs = $derived([
+		{ value: '', label: 'All', count: counts?.total },
+		{ value: 'running', label: 'Running', count: counts?.running },
+		{ value: 'paused', label: 'Paused', count: counts?.paused },
+		{ value: 'disabled', label: 'Disabled', count: counts?.disabled }
+	]);
 	const canCreateKeys = $derived(auth.can.manage && !!auth.user);
 	const linkButton = (variant: 'default' | 'outline') =>
 		cn(
@@ -103,11 +140,12 @@
 		if (apps.list === null) return; // wait until the application is known
 		const typed = filter.trim();
 		const p = folderPrefix + typed;
-		// Debounce typing only; first load and folder changes fetch at once.
+		const st = stateFilter;
+		// Debounce typing only; first load, folder and tab changes fetch at once.
 		const delay = lastTyped !== undefined && typed !== lastTyped ? 300 : 0;
 		lastTyped = typed;
-		const debounce = setTimeout(() => load(p), delay);
-		const timer = setInterval(() => load(p), 5000);
+		const debounce = setTimeout(() => load(p, st), delay);
+		const timer = setInterval(() => load(p, st), 5000);
 		return () => {
 			clearTimeout(debounce);
 			clearInterval(timer);
@@ -130,10 +168,10 @@
 
 	const paged = $derived(paginate(rows, pageNum, pageSize));
 
-	// Back to the first page whenever the search changes.
+	// Back to the first page whenever the search or tab changes.
 	let lastFilter = '';
 	$effect.pre(() => {
-		const f = filter.trim();
+		const f = `${stateFilter}|${filter.trim()}`;
 		if (f !== lastFilter) {
 			lastFilter = f;
 			pageNum = 1;
@@ -160,6 +198,12 @@
 		{ id: 'name', header: 'Name', cell: ({ row }) => renderSnippet(nameCell, row.original) },
 		{ id: 'state', header: 'State', cell: ({ row }) => renderSnippet(stateCell, row.original) },
 		{
+			id: 'tasks',
+			header: 'Tasks',
+			class: 'text-right tabular-nums',
+			cell: ({ row }) => renderSnippet(tasksCell, row.original)
+		},
+		{
 			id: 'created',
 			header: 'Created',
 			class: 'text-right text-muted-foreground',
@@ -168,9 +212,12 @@
 	];
 
 	function folderSummary(f: FolderRow) {
-		const parts = [`${f.queues} queue${f.queues === 1 ? '' : 's'}`];
-		if (f.paused) parts.push(`${f.paused} paused`);
-		if (f.disabled) parts.push(`${f.disabled} disabled`);
+		const parts = [`${f.queues} ${stateFilter ? stateFilter + ' ' : ''}queue${f.queues === 1 ? '' : 's'}`];
+		// Under a tab every queue shares one state: the breakdown says nothing.
+		if (!stateFilter) {
+			if (f.paused) parts.push(`${f.paused} paused`);
+			if (f.disabled) parts.push(`${f.disabled} disabled`);
+		}
 		return parts.join(', ');
 	}
 </script>
@@ -208,6 +255,10 @@
 	</div>
 
 	<ErrorAlert message={error} />
+
+	{#if !forbidden && !firstRun}
+		<Tabs value={stateFilter} options={stateTabs} onValueChange={setStateFilter} />
+	{/if}
 
 	{#if forbidden}
 		<Card.Root>
@@ -267,7 +318,9 @@
 		>
 			{#snippet emptySnippet()}
 				{#if searching}
-					No queues matching “{folderPrefix}{filter.trim()}”.
+					No {stateFilter ? stateFilter + ' ' : ''}queues matching “{folderPrefix}{filter.trim()}”.
+				{:else if stateFilter}
+					No {stateFilter} queues{folder ? ` in ${folder}/` : ''}.
 				{:else if folder}
 					No queues in {folder}/.
 				{:else}
@@ -329,4 +382,9 @@
 
 {#snippet createdCell(row: Row)}
 	{#if row.kind === 'queue'}<TimeStamp value={row.queue.created_at} />{/if}
+{/snippet}
+
+{#snippet tasksCell(row: Row)}
+	{@const n = row.kind === 'folder' ? row.tasks : row.queue.task_count}
+	<span class={n ? 'font-medium' : 'text-muted-foreground'}>{num(n)}</span>
 {/snippet}
