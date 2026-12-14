@@ -188,6 +188,9 @@ jobs:
     needs: version
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
+    # A healthy multi-arch build takes a few minutes; fail fast instead of
+    # sitting until GitHub's 6-hour limit if something under QEMU hangs.
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -243,6 +246,8 @@ jobs:
             VERSION=${{ needs.version.outputs.version }}
             COMMIT=${{ github.sha }}
           tags: ${{ steps.tags.outputs.value }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   # Redeploy a server that runs :edge (e.g. a Coolify app) once the new
   # image is pushed. Does nothing unless both secrets are set:
