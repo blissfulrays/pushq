@@ -21,10 +21,12 @@ test: ## Unit + SQLite conformance + e2e
 	$(GO) vet ./...
 	$(GO) test -race ./...
 
+# -p 1: the Postgres tests in different packages share one database and
+# each drops and re-migrates its tables, so packages must not run in parallel.
 .PHONY: test-pg
 test-pg: ## Full suite including Postgres (needs PUSHQ_TEST_PG_URL)
 	@test -n "$$PUSHQ_TEST_PG_URL" || (echo "set PUSHQ_TEST_PG_URL"; exit 1)
-	$(GO) test -race -count=1 ./...
+	$(GO) test -race -count=1 -p 1 ./...
 
 .PHONY: sdk-test-ts
 sdk-test-ts: build-go
