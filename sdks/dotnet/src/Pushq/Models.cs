@@ -43,6 +43,14 @@ namespace Pushq
     {
         /// <summary>Tokens per second. Default 500.</summary>
         [JsonPropertyName("max_dispatches_per_second")] public double? MaxDispatchesPerSecond { get; set; }
+        /// <summary>
+        /// Dispatches per hour, spread evenly across the hour.
+        /// Use instead of <see cref="MaxDispatchesPerSecond"/> and <see cref="MaxBurstSize"/>;
+        /// combining them is rejected. On a queue patch, setting it switches the queue to hourly
+        /// mode; setting the per-second rate switches it back. On a returned queue it is set only
+        /// in hourly mode, and <see cref="MaxDispatchesPerSecond"/> is derived from it.
+        /// </summary>
+        [JsonPropertyName("max_dispatches_per_hour")] public int? MaxDispatchesPerHour { get; set; }
         /// <summary>Token bucket burst. 0 or unset = auto (clamp(ceil(rate), 1, 500)).</summary>
         [JsonPropertyName("max_burst_size")] public int? MaxBurstSize { get; set; }
         /// <summary>Max concurrent in-flight dispatches. Default 1000.</summary>

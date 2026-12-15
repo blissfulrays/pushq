@@ -7,6 +7,7 @@ import "time"
 
 type RateLimits struct {
 	MaxDispatchesPerSecond  *float64 `json:"max_dispatches_per_second,omitempty"`
+	MaxDispatchesPerHour    *int     `json:"max_dispatches_per_hour,omitempty" doc:"Rate as dispatches per hour, spread evenly across the hour (burst is always auto). Cannot be combined with max_dispatches_per_second or max_burst_size. On PATCH, setting it switches the queue to hourly mode; setting max_dispatches_per_second switches it back."`
 	MaxBurstSize            *int     `json:"max_burst_size,omitempty"`
 	MaxConcurrentDispatches *int     `json:"max_concurrent_dispatches,omitempty"`
 }
@@ -77,7 +78,8 @@ type QueueResponse struct {
 }
 
 type RateLimitsResponse struct {
-	MaxDispatchesPerSecond  float64 `json:"max_dispatches_per_second"`
+	MaxDispatchesPerSecond  float64 `json:"max_dispatches_per_second"` // derived (per_hour / 3600) in hourly mode
+	MaxDispatchesPerHour    *int    `json:"max_dispatches_per_hour" doc:"Set only when the queue uses an hourly rate limit; max_dispatches_per_second is then derived from it (per hour / 3600)."`
 	MaxBurstSize            int     `json:"max_burst_size"` // resolved effective burst
 	MaxConcurrentDispatches int     `json:"max_concurrent_dispatches"`
 }

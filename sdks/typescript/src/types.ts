@@ -2,6 +2,13 @@
 export interface RateLimits {
   /** Tokens per second. Default 500. */
   maxDispatchesPerSecond?: number;
+  /**
+   * Dispatches per hour, spread evenly across the hour. Use instead of
+   * `maxDispatchesPerSecond` and `maxBurstSize`; combining them is rejected.
+   * On `patchQueue`, setting it switches the queue to hourly mode; setting
+   * `maxDispatchesPerSecond` switches it back.
+   */
+  maxDispatchesPerHour?: number;
   /** Token bucket burst. 0/omitted = auto: clamp(ceil(rate), 1, 500). */
   maxBurstSize?: number;
   /** Max concurrent in-flight dispatches. Default 1000. */
@@ -48,7 +55,11 @@ export interface QueuePatch extends QueueConfig {
 export interface Queue {
   name: string;
   state: "running" | "paused" | "disabled";
-  rateLimits: Required<RateLimits>;
+  /**
+   * `maxDispatchesPerHour` is set only when the queue uses an hourly rate;
+   * `maxDispatchesPerSecond` is then derived from it (per hour / 3600).
+   */
+  rateLimits: Required<Omit<RateLimits, "maxDispatchesPerHour">> & { maxDispatchesPerHour?: number };
   retry: Required<RetryConfig>;
   target: {
     baseUrl?: string;

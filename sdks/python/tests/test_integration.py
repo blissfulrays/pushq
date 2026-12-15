@@ -161,3 +161,18 @@ def test_create_queue_on_enqueue(server):
                               create_queue={"target": {"base_url": server["receiver_url"]}})
         assert all(r.task is not None for r in res)
         wait_for(lambda: sum(1 for r in received if r["path"] == "/auto") >= 4, what="auto deliveries")
+
+
+def test_hourly_rate_limit(server):
+    pq = Pushq(f"http://127.0.0.1:{PORT}")
+    q = pq.upsert_queue("py-hourly", rate_limits=RateLimits(max_dispatches_per_hour=3600))
+    assert q.rate_limits.max_dispatches_per_hour == 3600
+    assert q.rate_limits.max_dispatches_per_second == 1
+
+    with pytest.raises(PushqError) as e:
+        pq.patch_queue("py-hourly", rate_limits=RateLimits(max_dispatches_per_hour=10, max_burst_size=5))
+    assert e.value.status == 400
+
+    q = pq.patch_queue("py-hourly", rate_limits=RateLimits(max_dispatches_per_second=4))
+    assert q.rate_limits.max_dispatches_per_hour is None
+    assert q.rate_limits.max_dispatches_per_second == 4

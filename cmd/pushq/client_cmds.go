@@ -125,7 +125,7 @@ func queuesCmd() *cobra.Command {
 	ls.Flags().StringVar(&prefix, "prefix", "", "name prefix filter")
 
 	var rate float64
-	var burst, concurrency, maxAttempts int
+	var burst, ratePerHour, concurrency, maxAttempts int
 	var minBackoff, maxBackoff time.Duration
 	var baseURL, methodOverride, dlq, secret string
 	upsert := &cobra.Command{
@@ -139,6 +139,9 @@ func queuesCmd() *cobra.Command {
 			rl := body["rate_limits"].(map[string]any)
 			if cmd.Flags().Changed("rate") {
 				rl["max_dispatches_per_second"] = rate
+			}
+			if cmd.Flags().Changed("rate-per-hour") {
+				rl["max_dispatches_per_hour"] = ratePerHour
 			}
 			if cmd.Flags().Changed("burst") {
 				rl["max_burst_size"] = burst
@@ -173,7 +176,10 @@ func queuesCmd() *cobra.Command {
 		},
 	}
 	upsert.Flags().Float64Var(&rate, "rate", 0, "max dispatches per second")
+	upsert.Flags().IntVar(&ratePerHour, "rate-per-hour", 0, "max dispatches per hour, spread evenly (instead of --rate and --burst)")
 	upsert.Flags().IntVar(&burst, "burst", 0, "max burst size (0 = auto)")
+	upsert.MarkFlagsMutuallyExclusive("rate-per-hour", "rate")
+	upsert.MarkFlagsMutuallyExclusive("rate-per-hour", "burst")
 	upsert.Flags().IntVar(&concurrency, "concurrency", 0, "max concurrent dispatches")
 	upsert.Flags().IntVar(&maxAttempts, "max-attempts", 0, "retry max attempts (-1 unlimited)")
 	upsert.Flags().DurationVar(&minBackoff, "min-backoff", 0, "retry min backoff (e.g. 1s)")

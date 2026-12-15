@@ -13,6 +13,9 @@ public final class RateLimits {
     @JsonProperty("max_dispatches_per_second")
     private Double maxDispatchesPerSecond;
 
+    @JsonProperty("max_dispatches_per_hour")
+    private Integer maxDispatchesPerHour;
+
     @JsonProperty("max_burst_size")
     private Integer maxBurstSize;
 
@@ -24,6 +27,7 @@ public final class RateLimits {
 
     private RateLimits(Builder b) {
         this.maxDispatchesPerSecond = b.maxDispatchesPerSecond;
+        this.maxDispatchesPerHour = b.maxDispatchesPerHour;
         this.maxBurstSize = b.maxBurstSize;
         this.maxConcurrentDispatches = b.maxConcurrentDispatches;
     }
@@ -34,6 +38,14 @@ public final class RateLimits {
 
     public Double getMaxDispatchesPerSecond() {
         return maxDispatchesPerSecond;
+    }
+
+    /**
+     * Set only when the queue uses an hourly rate; {@link #getMaxDispatchesPerSecond()}
+     * is then derived from it (per hour / 3600).
+     */
+    public Integer getMaxDispatchesPerHour() {
+        return maxDispatchesPerHour;
     }
 
     /** In responses this is the resolved effective burst. */
@@ -47,6 +59,7 @@ public final class RateLimits {
 
     public static final class Builder {
         private Double maxDispatchesPerSecond;
+        private Integer maxDispatchesPerHour;
         private Integer maxBurstSize;
         private Integer maxConcurrentDispatches;
 
@@ -55,6 +68,17 @@ public final class RateLimits {
 
         public Builder maxDispatchesPerSecond(double maxDispatchesPerSecond) {
             this.maxDispatchesPerSecond = maxDispatchesPerSecond;
+            return this;
+        }
+
+        /**
+         * Dispatches per hour, spread evenly across the hour. Use instead of
+         * {@link #maxDispatchesPerSecond(double)} and {@link #maxBurstSize(int)};
+         * combining them is rejected. On a queue patch, setting it switches the
+         * queue to hourly mode; setting the per-second rate switches it back.
+         */
+        public Builder maxDispatchesPerHour(int maxDispatchesPerHour) {
+            this.maxDispatchesPerHour = maxDispatchesPerHour;
             return this;
         }
 

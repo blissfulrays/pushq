@@ -178,4 +178,12 @@ func TestCreateQueueOnEnqueue(t *testing.T) {
 	if _, err := c.CreateTasks(ctx, "q", []TaskCreate{{Path: "/p", CreateQueue: &cfg}}); err == nil {
 		t.Error("item-level CreateQueue in CreateTasks was accepted")
 	}
+
+	hourly := QueueConfig{RateLimits: &RateLimits{MaxDispatchesPerHour: Int(1000)}}
+	if _, err := c.CreateTask(ctx, "q", TaskCreate{Path: "/p", CreateQueue: &hourly}); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(bodies[len(bodies)-1]["create_queue"]); got != `{"rate_limits":{"max_dispatches_per_hour":1000}}` {
+		t.Errorf("hourly create_queue = %s", got)
+	}
 }

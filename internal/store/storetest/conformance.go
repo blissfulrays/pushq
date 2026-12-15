@@ -108,6 +108,54 @@ func Run(t *testing.T, factory Factory) {
 		}
 	})
 
+	t.Run("HourlyRateLimit", func(t *testing.T) {
+		s := factory(t)
+		u := upsert("q1")
+		u.RateLimits.SetPerHour(1800)
+
+		q, _, err := s.UpsertQueue(ctx, u, t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.RateLimits.MaxDispatchesPerHour != 1800 || q.RateLimits.MaxDispatchesPerSecond != 0.5 ||
+			q.RateLimits.MaxBurstSize != 0 {
+			t.Fatalf("created with %+v", q.RateLimits)
+		}
+		if got, err := s.GetQueue(ctx, "q1"); err != nil || got.RateLimits != q.RateLimits {
+			t.Fatalf("get = %+v, %v", got.RateLimits, err)
+		}
+
+		// The same hourly config is a noop.
+		if _, outcome, err := s.UpsertQueue(ctx, u, t0.Add(time.Minute)); err != nil || outcome != store.UpsertNoop {
+			t.Fatalf("same hourly config: outcome=%v err=%v", outcome, err)
+		}
+
+		// Patching a per-second rate switches the queue out of hourly mode.
+		rate := 3.0
+		q, err = s.PatchQueue(ctx, "q1", store.QueuePatch{MaxDispatchesPerSecond: &rate}, t0.Add(2*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.RateLimits.MaxDispatchesPerHour != 0 || q.RateLimits.MaxDispatchesPerSecond != 3 {
+			t.Fatalf("after per-second patch: %+v", q.RateLimits)
+		}
+
+		// And patching an hourly rate switches it back, resetting a custom burst.
+		burst := 7
+		if _, err := s.PatchQueue(ctx, "q1", store.QueuePatch{MaxBurstSize: &burst}, t0.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		perHour := 360
+		q, err = s.PatchQueue(ctx, "q1", store.QueuePatch{MaxDispatchesPerHour: &perHour}, t0.Add(4*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.RateLimits.MaxDispatchesPerHour != 360 || q.RateLimits.MaxDispatchesPerSecond != 0.1 ||
+			q.RateLimits.MaxBurstSize != 0 {
+			t.Fatalf("after hourly patch: %+v", q.RateLimits)
+		}
+	})
+
 	t.Run("SecretKeepSemantics", func(t *testing.T) {
 		s := factory(t)
 		u := upsert("q1")

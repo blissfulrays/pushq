@@ -201,6 +201,17 @@ public class ClientTests
     }
 
     [Fact]
+    public async Task CreateQueueSendsHourlyRateLimit()
+    {
+        var (c, rec) = Client();
+        rec.Status = HttpStatusCode.Created;
+        rec.Response = TaskJson;
+        var cfg = new QueueConfig { RateLimits = new RateLimits { MaxDispatchesPerHour = 1000 } };
+        await c.CreateTaskAsync("q", new TaskCreate { Path = "/p", CreateQueue = cfg });
+        Assert.Equal(@"{""path"":""/p"",""create_queue"":{""rate_limits"":{""max_dispatches_per_hour"":1000}}}", rec.Requests[0].Body);
+    }
+
+    [Fact]
     public async Task ConflictingTaskFieldsAreRejectedLocally()
     {
         var (c, rec) = Client();

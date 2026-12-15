@@ -41,3 +41,13 @@ def test_batch_create_queue_goes_on_the_batch():
         with pytest.raises(ValueError):
             pq.create_tasks("q", [{"path": "/a", "create_queue": {}}])
     assert sent[0] == {"tasks": [{"path": "/a"}], "create_queue": {"target": {"base_url": "https://x"}}}
+
+
+def test_create_queue_hourly_rate_limit():
+    sent = []
+    with client(sent) as pq:
+        pq.create_task("q", path="/p", create_queue=QueueConfig(
+            rate_limits=RateLimits(max_dispatches_per_hour=1000, max_concurrent_dispatches=2)))
+    assert sent[0]["create_queue"] == {
+        "rate_limits": {"max_dispatches_per_hour": 1000, "max_concurrent_dispatches": 2},
+    }

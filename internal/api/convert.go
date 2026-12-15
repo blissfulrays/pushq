@@ -136,8 +136,14 @@ func queuePutToUpsert(name string, p types.QueuePut) (store.QueueUpsert, error) 
 		KeepSecret: true,
 	}
 	if p.RateLimits != nil {
+		if err := checkRateLimitsRequest(p.RateLimits); err != nil {
+			return u, err
+		}
 		if p.RateLimits.MaxDispatchesPerSecond != nil {
 			u.RateLimits.MaxDispatchesPerSecond = *p.RateLimits.MaxDispatchesPerSecond
+		}
+		if p.RateLimits.MaxDispatchesPerHour != nil {
+			u.RateLimits.SetPerHour(*p.RateLimits.MaxDispatchesPerHour)
 		}
 		if p.RateLimits.MaxBurstSize != nil {
 			u.RateLimits.MaxBurstSize = *p.RateLimits.MaxBurstSize
@@ -185,11 +191,41 @@ func queuePutToUpsert(name string, p types.QueuePut) (store.QueueUpsert, error) 
 	return u, nil
 }
 
+// maxDispatchesPerHour matches the 10000/s cap on max_dispatches_per_second.
+const maxDispatchesPerHour = 10000 * 3600
+
+// checkRateLimitsRequest rejects rate-limit fields that cannot be combined in
+// one request. max_dispatches_per_hour replaces both the per-second rate and
+// the burst: a custom burst would let a queue exceed the hourly limit.
+func checkRateLimitsRequest(rl *types.RateLimits) error {
+	if rl.MaxDispatchesPerHour == nil {
+		return nil
+	}
+	if rl.MaxDispatchesPerSecond != nil {
+		return errf("rate_limits.max_dispatches_per_hour cannot be combined with max_dispatches_per_second")
+	}
+	if rl.MaxBurstSize != nil {
+		return errf("rate_limits.max_dispatches_per_hour cannot be combined with max_burst_size")
+	}
+	if n := *rl.MaxDispatchesPerHour; n < 1 || n > maxDispatchesPerHour {
+		return errf("rate_limits.max_dispatches_per_hour must be in [1, %d]", maxDispatchesPerHour)
+	}
+	return nil
+}
+
 func validateUpsert(u store.QueueUpsert) error {
 	if err := validQueueName(u.Name); err != nil {
 		return err
 	}
 	rl := u.RateLimits
+	if rl.MaxDispatchesPerHour != 0 {
+		if rl.MaxDispatchesPerHour < 1 || rl.MaxDispatchesPerHour > maxDispatchesPerHour {
+			return errf("rate_limits.max_dispatches_per_hour must be in [1, %d]", maxDispatchesPerHour)
+		}
+		if rl.MaxBurstSize != 0 {
+			return errf("rate_limits.max_burst_size cannot be set on a queue that uses max_dispatches_per_hour")
+		}
+	}
 	if rl.MaxDispatchesPerSecond <= 0 || rl.MaxDispatchesPerSecond > 10000 {
 		return errf("rate_limits.max_dispatches_per_second must be in (0, 10000]")
 	}
@@ -235,7 +271,11 @@ func queuePatchToStore(p types.QueuePatch) (store.QueuePatch, error) {
 		sp.State = &st
 	}
 	if p.RateLimits != nil {
+		if err := checkRateLimitsRequest(p.RateLimits); err != nil {
+			return sp, err
+		}
 		sp.MaxDispatchesPerSecond = p.RateLimits.MaxDispatchesPerSecond
+		sp.MaxDispatchesPerHour = p.RateLimits.MaxDispatchesPerHour
 		sp.MaxBurstSize = p.RateLimits.MaxBurstSize
 		sp.MaxConcurrentDispatches = p.RateLimits.MaxConcurrentDispatches
 	}
@@ -274,6 +314,7 @@ func queueToResponse(q store.Queue) types.QueueResponse {
 		State: string(q.State),
 		RateLimits: types.RateLimitsResponse{
 			MaxDispatchesPerSecond:  q.RateLimits.MaxDispatchesPerSecond,
+			MaxDispatchesPerHour:    perHourOrNil(q.RateLimits.MaxDispatchesPerHour),
 			MaxBurstSize:            q.RateLimits.EffectiveBurst(),
 			MaxConcurrentDispatches: q.RateLimits.MaxConcurrentDispatches,
 		},
@@ -491,4 +532,11 @@ func taskToResponse(t store.Task) types.TaskResponse {
 		resp.LastAttempt = &types.LastAttempt{At: *t.LastAttemptAt, Status: t.LastStatus, Error: t.LastError}
 	}
 	return resp
+}
+
+func perHourOrNil(n int) *int {
+	if n == 0 {
+		return nil
+	}
+	return &n
 }
