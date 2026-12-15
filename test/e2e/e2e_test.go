@@ -367,6 +367,50 @@ func TestRateLimitPacing(t *testing.T) {
 	}
 }
 
+func TestHourlyRateLimit(t *testing.T) {
+	h := newHarness(t)
+	h.upsertQueue("hourly", map[string]any{
+		"rate_limits": map[string]any{"max_dispatches_per_hour": 7200, "max_concurrent_dispatches": 4},
+	})
+	rl := h.mustDo("GET", "/v1/queues/hourly", nil, 200)["rate_limits"].(map[string]any)
+	if rl["max_dispatches_per_hour"] != 7200.0 || rl["max_dispatches_per_second"] != 2.0 ||
+		rl["max_burst_size"] != 2.0 || rl["max_concurrent_dispatches"] != 4.0 {
+		t.Fatalf("hourly queue rate_limits = %v", rl)
+	}
+
+	// 7200/hour = 2/s with an auto burst of 2: four tasks take ≥ ~1s.
+	for i := 0; i < 4; i++ {
+		h.mustDo("POST", "/v1/queues/hourly/tasks", map[string]any{"path": "/hourly"}, 201)
+	}
+	waitFor(t, 10*time.Second, "4 paced deliveries", func() bool { return h.receiver.count("/hourly") >= 4 })
+	reqs := h.receiver.requests()
+	if span := reqs[len(reqs)-1].At.Sub(reqs[0].At); span < 700*time.Millisecond {
+		t.Errorf("deliveries too fast for 7200/hour: span=%v", span)
+	}
+
+	// Conflicting fields are rejected on PUT, PATCH and create-on-enqueue.
+	conflicts := []map[string]any{
+		{"max_dispatches_per_hour": 100, "max_dispatches_per_second": 1},
+		{"max_dispatches_per_hour": 100, "max_burst_size": 5},
+		{"max_dispatches_per_hour": 0},
+	}
+	for _, c := range conflicts {
+		body := map[string]any{"rate_limits": c}
+		h.mustDo("PUT", "/v1/queues/hourly", body, 400)
+		h.mustDo("PATCH", "/v1/queues/hourly", body, 400)
+		h.mustDo("POST", "/v1/queues/other/tasks", map[string]any{"url": h.receiver.URL + "/x", "create_queue": body}, 400)
+	}
+	// A custom burst on a queue already in hourly mode is rejected too.
+	h.mustDo("PATCH", "/v1/queues/hourly", map[string]any{"rate_limits": map[string]any{"max_burst_size": 5}}, 400)
+
+	// PATCHing a per-second rate switches the queue out of hourly mode.
+	q := h.mustDo("PATCH", "/v1/queues/hourly", map[string]any{"rate_limits": map[string]any{"max_dispatches_per_second": 3}}, 200)
+	rl = q["rate_limits"].(map[string]any)
+	if rl["max_dispatches_per_hour"] != nil || rl["max_dispatches_per_second"] != 3.0 || rl["max_concurrent_dispatches"] != 4.0 {
+		t.Fatalf("after per-second patch: %v", rl)
+	}
+}
+
 func TestConcurrencyCap(t *testing.T) {
 	h := newHarness(t)
 	h.receiver.handler = func(n int, w http.ResponseWriter, r *http.Request) {

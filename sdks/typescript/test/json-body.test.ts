@@ -47,4 +47,11 @@ describe("createQueue", () => {
     expect(bodies[1].create_queue).toEqual({});
     await expect(pq.createTasks("q", [{ path: "/p", createQueue: {} }])).rejects.toThrow(/options/);
   });
+
+  it("sends an hourly rate limit", async () => {
+    const bodies: any[] = [];
+    const pq = new Pushq({ baseUrl: "http://pushq.test", fetch: recordingFetch(bodies) });
+    await pq.createTask("q", { path: "/p", createQueue: { rateLimits: { maxDispatchesPerHour: 1000 } } });
+    expect(bodies[0].create_queue).toEqual({ rate_limits: { max_dispatches_per_hour: 1000 } });
+  });
 });

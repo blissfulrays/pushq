@@ -223,6 +223,8 @@
 	const rateSummary = $derived.by(() => {
 		const rl = queue?.rate_limits;
 		if (!rl) return '—';
+		// Hourly queues spread dispatches evenly; their burst is always auto.
+		if (rl.max_dispatches_per_hour) return `${num(rl.max_dispatches_per_hour)}/hour`;
 		return `${num(rl.max_dispatches_per_second)}/s · burst ${num(rl.max_burst_size)}`;
 	});
 </script>

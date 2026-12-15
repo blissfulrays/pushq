@@ -203,6 +203,19 @@ class PushqClientTest {
     }
 
     @Test
+    void createQueueSendsHourlyRateLimit() throws IOException {
+        canned = new Canned(201, "application/json", QUEUE_JSON);
+
+        client.createQueue("emails", QueueConfig.builder()
+                .rateLimits(RateLimits.builder().maxDispatchesPerHour(1000).build())
+                .build());
+
+        JsonNode rl = requestJson().get("rate_limits");
+        assertEquals(1000, rl.get("max_dispatches_per_hour").asInt());
+        assertFalse(rl.has("max_dispatches_per_second"));
+    }
+
+    @Test
     void patchQueueSendsOnlySetFields() throws IOException {
         canned = new Canned(200, "application/json", QUEUE_JSON);
 

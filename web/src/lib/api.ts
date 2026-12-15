@@ -33,6 +33,8 @@ export function errorMessage(e: unknown): string {
 
 export interface RateLimits {
 	max_dispatches_per_second?: number;
+	/** Set only when the queue uses an hourly rate limit. */
+	max_dispatches_per_hour?: number | null;
 	max_burst_size?: number;
 	max_concurrent_dispatches?: number;
 }

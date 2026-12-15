@@ -5,9 +5,15 @@ import "time"
 // RateLimits mirrors GCP Cloud Tasks queue rate limits. Nil fields = server
 // defaults.
 type RateLimits struct {
-	MaxDispatchesPerSecond  *float64 `json:"max_dispatches_per_second,omitempty"`
-	MaxBurstSize            *int     `json:"max_burst_size,omitempty"`
-	MaxConcurrentDispatches *int     `json:"max_concurrent_dispatches,omitempty"`
+	MaxDispatchesPerSecond *float64 `json:"max_dispatches_per_second,omitempty"`
+	// MaxDispatchesPerHour sets the rate per hour instead, spread evenly
+	// across the hour. It cannot be combined
+	// with MaxDispatchesPerSecond or MaxBurstSize. On PatchQueue, setting it
+	// switches the queue to hourly mode; setting MaxDispatchesPerSecond
+	// switches it back.
+	MaxDispatchesPerHour    *int `json:"max_dispatches_per_hour,omitempty"`
+	MaxBurstSize            *int `json:"max_burst_size,omitempty"`
+	MaxConcurrentDispatches *int `json:"max_concurrent_dispatches,omitempty"`
 }
 
 // Retry mirrors GCP Cloud Tasks retry semantics. On a task, any subset
@@ -39,12 +45,15 @@ type QueueConfig struct {
 }
 
 type Queue struct {
-	Name  string `json:"name"`
-	State string `json:"state"`
+	Name          string `json:"name"`
+	State         string `json:"state"`
 	RateLimitsSet struct {
-		MaxDispatchesPerSecond  float64 `json:"max_dispatches_per_second"`
-		MaxBurstSize            int     `json:"max_burst_size"`
-		MaxConcurrentDispatches int     `json:"max_concurrent_dispatches"`
+		MaxDispatchesPerSecond float64 `json:"max_dispatches_per_second"`
+		// MaxDispatchesPerHour is set only when the queue uses an hourly
+		// rate; MaxDispatchesPerSecond is then derived from it.
+		MaxDispatchesPerHour    *int `json:"max_dispatches_per_hour"`
+		MaxBurstSize            int  `json:"max_burst_size"`
+		MaxConcurrentDispatches int  `json:"max_concurrent_dispatches"`
 	} `json:"rate_limits"`
 	RetrySet struct {
 		MaxAttempts             int     `json:"max_attempts"`

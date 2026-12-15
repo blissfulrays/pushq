@@ -12,7 +12,7 @@ import (
 	"github.com/blissfulrays/pushq/internal/store"
 )
 
-const queueCols = `id, name, state, max_dispatches_per_second, max_burst_size, max_concurrent_dispatches,
+const queueCols = `id, name, state, max_dispatches_per_second, max_dispatches_per_hour, max_burst_size, max_concurrent_dispatches,
 retry_max_attempts, retry_max_duration_ms, retry_min_backoff_ms, retry_max_backoff_ms, retry_max_doublings,
 target_base_url, target_method, target_headers, signing_secret, dead_letter_queue,
 purged_at, config_version, created_at, updated_at`
@@ -27,18 +27,21 @@ type querier interface {
 
 func scanQueue(r rowScanner) (store.Queue, error) {
 	var q store.Queue
-	var burst sql.NullInt64
+	var perHour, burst sql.NullInt64
 	var maxDurMS, minBackMS, maxBackMS int64
 	var baseURL, method, headersJSON, secret, dlq sql.NullString
 	var purged sql.NullTime
 	var created, updated time.Time
 	err := r.Scan(&q.ID, &q.Name, &q.State,
-		&q.RateLimits.MaxDispatchesPerSecond, &burst, &q.RateLimits.MaxConcurrentDispatches,
+		&q.RateLimits.MaxDispatchesPerSecond, &perHour, &burst, &q.RateLimits.MaxConcurrentDispatches,
 		&q.Retry.MaxAttempts, &maxDurMS, &minBackMS, &maxBackMS, &q.Retry.MaxDoublings,
 		&baseURL, &method, &headersJSON, &secret, &dlq,
 		&purged, &q.ConfigVersion, &created, &updated)
 	if err != nil {
 		return q, err
+	}
+	if perHour.Valid {
+		q.RateLimits.MaxDispatchesPerHour = int(perHour.Int64)
 	}
 	if burst.Valid {
 		q.RateLimits.MaxBurstSize = int(burst.Int64)
@@ -104,22 +107,19 @@ func (s *Store) GetQueuesByID(ctx context.Context, ids []int64) ([]store.Queue, 
 }
 
 const insertQueueSQL = `INSERT INTO queues (
-name, max_dispatches_per_second, max_burst_size, max_concurrent_dispatches,
+name, max_dispatches_per_second, max_dispatches_per_hour, max_burst_size, max_concurrent_dispatches,
 retry_max_attempts, retry_max_duration_ms, retry_min_backoff_ms, retry_max_backoff_ms, retry_max_doublings,
 target_base_url, target_method, target_headers, signing_secret, dead_letter_queue,
-created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`
+created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
 
 func insertQueueArgs(u store.QueueUpsert, now time.Time) ([]any, error) {
 	headers, err := jsonOrNil(u.Target.HeaderOverrides)
 	if err != nil {
 		return nil, err
 	}
-	var burst any
-	if u.RateLimits.MaxBurstSize > 0 {
-		burst = u.RateLimits.MaxBurstSize
-	}
+	burst, perHour := nullableRateLimits(u.RateLimits)
 	return []any{
-		u.Name, u.RateLimits.MaxDispatchesPerSecond, burst, u.RateLimits.MaxConcurrentDispatches,
+		u.Name, u.RateLimits.MaxDispatchesPerSecond, perHour, burst, u.RateLimits.MaxConcurrentDispatches,
 		u.Retry.MaxAttempts, u.Retry.MaxRetryDuration.Milliseconds(), u.Retry.MinBackoff.Milliseconds(),
 		u.Retry.MaxBackoff.Milliseconds(), u.Retry.MaxDoublings,
 		nullableStr(u.Target.BaseURL), nullableStr(u.Target.Method), headers,
@@ -148,9 +148,7 @@ func (s *Store) CreateQueue(ctx context.Context, u store.QueueUpsert, now time.T
 }
 
 func sameConfig(q store.Queue, u store.QueueUpsert) bool {
-	if q.RateLimits.MaxDispatchesPerSecond != u.RateLimits.MaxDispatchesPerSecond ||
-		q.RateLimits.MaxBurstSize != u.RateLimits.MaxBurstSize ||
-		q.RateLimits.MaxConcurrentDispatches != u.RateLimits.MaxConcurrentDispatches {
+	if q.RateLimits != u.RateLimits {
 		return false
 	}
 	if q.Retry != u.Retry {
@@ -238,17 +236,14 @@ func updateQueueConfig(ctx context.Context, tx querier, u store.QueueUpsert, sta
 	if err != nil {
 		return err
 	}
-	var burst any
-	if u.RateLimits.MaxBurstSize > 0 {
-		burst = u.RateLimits.MaxBurstSize
-	}
+	burst, perHour := nullableRateLimits(u.RateLimits)
 	_, err = tx.ExecContext(ctx, `UPDATE queues SET
-		state=$1, max_dispatches_per_second=$2, max_burst_size=$3, max_concurrent_dispatches=$4,
-		retry_max_attempts=$5, retry_max_duration_ms=$6, retry_min_backoff_ms=$7, retry_max_backoff_ms=$8, retry_max_doublings=$9,
-		target_base_url=$10, target_method=$11, target_headers=$12, signing_secret=$13, dead_letter_queue=$14,
-		config_version=config_version+1, updated_at=$15 WHERE name=$16`,
+		state=$1, max_dispatches_per_second=$2, max_dispatches_per_hour=$3, max_burst_size=$4, max_concurrent_dispatches=$5,
+		retry_max_attempts=$6, retry_max_duration_ms=$7, retry_min_backoff_ms=$8, retry_max_backoff_ms=$9, retry_max_doublings=$10,
+		target_base_url=$11, target_method=$12, target_headers=$13, signing_secret=$14, dead_letter_queue=$15,
+		config_version=config_version+1, updated_at=$16 WHERE name=$17`,
 		state,
-		u.RateLimits.MaxDispatchesPerSecond, burst, u.RateLimits.MaxConcurrentDispatches,
+		u.RateLimits.MaxDispatchesPerSecond, perHour, burst, u.RateLimits.MaxConcurrentDispatches,
 		u.Retry.MaxAttempts, u.Retry.MaxRetryDuration.Milliseconds(), u.Retry.MinBackoff.Milliseconds(),
 		u.Retry.MaxBackoff.Milliseconds(), u.Retry.MaxDoublings,
 		nullableStr(u.Target.BaseURL), nullableStr(u.Target.Method), headers,
@@ -276,15 +271,7 @@ func (s *Store) PatchQueue(ctx context.Context, name string, p store.QueuePatch,
 	if p.State != nil {
 		state = *p.State
 	}
-	if p.MaxDispatchesPerSecond != nil {
-		u.RateLimits.MaxDispatchesPerSecond = *p.MaxDispatchesPerSecond
-	}
-	if p.MaxBurstSize != nil {
-		u.RateLimits.MaxBurstSize = *p.MaxBurstSize
-	}
-	if p.MaxConcurrentDispatches != nil {
-		u.RateLimits.MaxConcurrentDispatches = *p.MaxConcurrentDispatches
-	}
+	p.ApplyRateLimits(&u.RateLimits)
 	if p.RetryMaxAttempts != nil {
 		u.Retry.MaxAttempts = *p.RetryMaxAttempts
 	}
@@ -605,4 +592,15 @@ func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, `%`, `\%`)
 	s = strings.ReplaceAll(s, `_`, `\_`)
 	return s
+}
+
+// nullableRateLimits maps the 0 = unset rate-limit fields to SQL NULL.
+func nullableRateLimits(r store.RateLimits) (burst, perHour any) {
+	if r.MaxBurstSize > 0 {
+		burst = r.MaxBurstSize
+	}
+	if r.MaxDispatchesPerHour > 0 {
+		perHour = r.MaxDispatchesPerHour
+	}
+	return burst, perHour
 }

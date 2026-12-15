@@ -23,13 +23,25 @@ def _dt(value: Optional[str]) -> Optional[datetime]:
 
 @dataclass
 class RateLimits:
+    """Queue rate limits.
+
+    ``max_dispatches_per_hour`` sets the rate per hour instead of per second,
+    spread evenly across the hour. It cannot be combined with
+    ``max_dispatches_per_second`` or ``max_burst_size``. On ``patch_queue``,
+    setting it switches the queue to hourly mode; setting
+    ``max_dispatches_per_second`` switches it back. On a returned queue it is
+    set only in hourly mode, and ``max_dispatches_per_second`` is derived from it.
+    """
+
     max_dispatches_per_second: Optional[float] = None
     max_burst_size: Optional[int] = None
     max_concurrent_dispatches: Optional[int] = None
+    max_dispatches_per_hour: Optional[int] = None
 
     def to_wire(self) -> Dict[str, Any]:
         return _prune(
             max_dispatches_per_second=self.max_dispatches_per_second,
+            max_dispatches_per_hour=self.max_dispatches_per_hour,
             max_burst_size=self.max_burst_size,
             max_concurrent_dispatches=self.max_concurrent_dispatches,
         )
@@ -110,6 +122,7 @@ class Queue:
                 max_dispatches_per_second=rl.get("max_dispatches_per_second"),
                 max_burst_size=rl.get("max_burst_size"),
                 max_concurrent_dispatches=rl.get("max_concurrent_dispatches"),
+                max_dispatches_per_hour=rl.get("max_dispatches_per_hour"),
             ),
             retry=Retry.from_wire(w.get("retry")) or Retry(),
             target_base_url=tg.get("base_url"),

@@ -65,6 +65,7 @@ export function queueConfigToWire(cfg: QueueConfig | QueuePatch): Record<string,
   const rateLimits = cfg.rateLimits
     ? prune({
         max_dispatches_per_second: cfg.rateLimits.maxDispatchesPerSecond,
+        max_dispatches_per_hour: cfg.rateLimits.maxDispatchesPerHour,
         max_burst_size: cfg.rateLimits.maxBurstSize,
         max_concurrent_dispatches: cfg.rateLimits.maxConcurrentDispatches,
       })
@@ -84,6 +85,7 @@ export function queueFromWire(w: any): Queue {
     state: w.state,
     rateLimits: {
       maxDispatchesPerSecond: w.rate_limits.max_dispatches_per_second,
+      maxDispatchesPerHour: w.rate_limits.max_dispatches_per_hour ?? undefined,
       maxBurstSize: w.rate_limits.max_burst_size,
       maxConcurrentDispatches: w.rate_limits.max_concurrent_dispatches,
     },

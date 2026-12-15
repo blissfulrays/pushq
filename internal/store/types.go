@@ -24,11 +24,32 @@ const (
 	TaskDeleted TaskState = "deleted"
 )
 
-// RateLimits mirrors GCP Cloud Tasks queue rate limits.
+// RateLimits mirrors GCP Cloud Tasks queue rate limits, plus an hourly mode.
 type RateLimits struct {
-	MaxDispatchesPerSecond  float64
+	// MaxDispatchesPerSecond is the token-bucket rate the scheduler uses. In
+	// hourly mode it is derived: MaxDispatchesPerHour / 3600.
+	MaxDispatchesPerSecond float64
+	// MaxDispatchesPerHour > 0 puts the queue in hourly mode; 0 = per-second
+	// mode. Hourly mode keeps MaxBurstSize at 0 (auto): up to 3600/hour that
+	// is a burst of 1, so the queue never exceeds this many in any rolling
+	// hour; above it, ceil(rate) dispatches can start together after idling.
+	MaxDispatchesPerHour    int
 	MaxBurstSize            int // 0 = auto: clamp(ceil(rate), 1, 500)
 	MaxConcurrentDispatches int
+}
+
+// SetPerHour switches r to hourly mode: the per-second rate is derived and
+// burst goes back to auto.
+func (r *RateLimits) SetPerHour(n int) {
+	r.MaxDispatchesPerHour = n
+	r.MaxDispatchesPerSecond = float64(n) / 3600
+	r.MaxBurstSize = 0
+}
+
+// SetPerSecond switches r to per-second mode.
+func (r *RateLimits) SetPerSecond(rate float64) {
+	r.MaxDispatchesPerSecond = rate
+	r.MaxDispatchesPerHour = 0
 }
 
 // RetryConfig mirrors GCP Cloud Tasks retry semantics.
@@ -147,6 +168,7 @@ type QueueUpsert struct {
 type QueuePatch struct {
 	State                   *QueueState
 	MaxDispatchesPerSecond  *float64
+	MaxDispatchesPerHour    *int
 	MaxBurstSize            *int
 	MaxConcurrentDispatches *int
 	RetryMaxAttempts        *int
@@ -164,6 +186,25 @@ type QueuePatch struct {
 	// transaction before anything is written; a non-nil error aborts the
 	// patch and is returned as-is.
 	Validate func(QueueUpsert) error
+}
+
+// ApplyRateLimits merges the patch's rate-limit fields into r. Setting
+// MaxDispatchesPerHour switches the queue to hourly mode (burst back to
+// auto); setting MaxDispatchesPerSecond switches it back to per-second mode.
+// Callers reject a patch that sets both.
+func (p QueuePatch) ApplyRateLimits(r *RateLimits) {
+	if p.MaxDispatchesPerHour != nil {
+		r.SetPerHour(*p.MaxDispatchesPerHour)
+	}
+	if p.MaxDispatchesPerSecond != nil {
+		r.SetPerSecond(*p.MaxDispatchesPerSecond)
+	}
+	if p.MaxBurstSize != nil {
+		r.MaxBurstSize = *p.MaxBurstSize
+	}
+	if p.MaxConcurrentDispatches != nil {
+		r.MaxConcurrentDispatches = *p.MaxConcurrentDispatches
+	}
 }
 
 type UpsertOutcome int
