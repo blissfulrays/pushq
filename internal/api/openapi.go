@@ -335,10 +335,20 @@ type schemaGen struct {
 var timeType = reflect.TypeOf(time.Time{})
 var rawJSONType = reflect.TypeOf(json.RawMessage{})
 
+// openAPINullable is implemented by request fields that tell null from
+// absent: the generator describes them as their value type or null.
+type openAPINullable interface{ OpenAPINullable() any }
+
+var nullableType = reflect.TypeOf((*openAPINullable)(nil)).Elem()
+
 // schema returns a schema for t, registering named structs as components.
 func (g *schemaGen) schema(t reflect.Type) map[string]any {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
+	}
+	if t.Implements(nullableType) {
+		inner := reflect.Zero(t).Interface().(openAPINullable).OpenAPINullable()
+		return map[string]any{"anyOf": []any{g.schema(reflect.TypeOf(inner)), map[string]any{"type": "null"}}}
 	}
 	switch {
 	case t == timeType:

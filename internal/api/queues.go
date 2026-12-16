@@ -26,7 +26,7 @@ func (s *Server) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, queueOut(r, q))
+	writeJSON(w, http.StatusCreated, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueuePut(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +57,7 @@ func (s *Server) handleQueuePut(w http.ResponseWriter, r *http.Request) {
 		result = "unchanged"
 	}
 	w.Header().Set("X-Pushq-Result", result)
-	writeJSON(w, status, queueOut(r, q))
+	writeJSON(w, status, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueueGet(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +66,7 @@ func (s *Server) handleQueueGet(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, queueOut(r, q))
+	writeJSON(w, http.StatusOK, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueuePatch(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +76,7 @@ func (s *Server) handleQueuePatch(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	p, err := queuePatchToStore(body)
+	p, err := queuePatchToStore(body, s.Now())
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -93,7 +93,7 @@ func (s *Server) handleQueuePatch(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, queueOut(r, q))
+	writeJSON(w, http.StatusOK, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueueList(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +133,7 @@ func (s *Server) handleQueueList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := types.QueueList{Queues: []types.QueueResponse{}, NextPageToken: next}
 	for _, q := range queues {
-		out.Queues = append(out.Queues, queueOut(r, q))
+		out.Queues = append(out.Queues, s.queueOut(r, q))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -169,7 +169,7 @@ func (s *Server) handleQueuePause(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, queueOut(r, q))
+	writeJSON(w, http.StatusOK, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueueResume(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +178,7 @@ func (s *Server) handleQueueResume(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, queueOut(r, q))
+	writeJSON(w, http.StatusOK, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueuePurge(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +187,7 @@ func (s *Server) handleQueuePurge(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, queueOut(r, q))
+	writeJSON(w, http.StatusAccepted, s.queueOut(r, q))
 }
 
 func (s *Server) handleQueueStats(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +216,9 @@ func (s *Server) handleQueueStats(w http.ResponseWriter, r *http.Request) {
 		Dispatched1h:    st.Dispatched1h,
 		Errors1h:        st.Errors1h,
 		LastPurge:       q.PurgedAt,
+		Expired:         st.Expired,
+		Expired1m:       st.Expired1m,
+		Expired1h:       st.Expired1h,
 	}
 	if st.OldestDueAt != nil {
 		age := now.Sub(*st.OldestDueAt).Seconds()

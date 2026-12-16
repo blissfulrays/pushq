@@ -7,7 +7,7 @@ import enum
 import json
 import uuid
 from collections.abc import Mapping
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Union
 from urllib.parse import quote
@@ -21,12 +21,25 @@ from ._models import (
     Queue,
     QueueConfig,
     QueueStats,
+    RateLimitOverride,
     RateLimits,
     Retry,
     Target,
     Task,
+    _iso,
     _prune,
 )
+
+
+class _Unset(enum.Enum):
+    UNSET = "UNSET"
+
+
+UNSET = _Unset.UNSET
+"""Default of ``patch_queue``'s ``rate_limit_override``: leave it unchanged
+(``None`` clears it)."""
+
+OverrideArg = Union[RateLimitOverride, Dict[str, Any], None, _Unset]
 
 
 DEFAULT_BASE_URL = "https://api.pushqueue.dev"
@@ -81,6 +94,28 @@ def _queue_config_wire(
         target=target.to_wire() if target else None,
         dead_letter_queue=dead_letter_queue,
     )
+
+
+def _patch_wire(
+    rate_limits: Optional[RateLimits],
+    retry: Optional[Retry],
+    target: Optional[Target],
+    dead_letter_queue: Optional[str],
+    state: Optional[str],
+    rate_limit_override: OverrideArg,
+) -> Dict[str, Any]:
+    wire = _queue_config_wire(rate_limits, retry, target, dead_letter_queue, state)
+    if rate_limit_override is UNSET:
+        pass
+    elif rate_limit_override is None:
+        wire["rate_limit_override"] = None  # sent as JSON null: clear it
+    elif isinstance(rate_limit_override, RateLimitOverride):
+        wire["rate_limit_override"] = rate_limit_override.to_wire()
+    elif isinstance(rate_limit_override, Mapping):
+        wire["rate_limit_override"] = dict(rate_limit_override)
+    else:
+        raise TypeError("pushq: rate_limit_override must be a RateLimitOverride, a dict or None")
+    return wire
 
 
 def _jsonable(v: Any) -> Any:
@@ -140,17 +175,13 @@ def _task_create_wire(
     dispatch_deadline_seconds: Optional[float],
     retry: Optional[Retry],
     create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+    expires_at: Optional[Union[datetime, str]] = None,
+    expire_after_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     if body is not None and json_body is not None:
         raise ValueError("pushq: provide body or json_body, not both")
-    schedule: Optional[str] = None
-    if isinstance(schedule_time, datetime):
-        dt = schedule_time
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        schedule = dt.isoformat()
-    elif isinstance(schedule_time, str):
-        schedule = schedule_time
+    if expires_at is not None and expire_after_seconds is not None:
+        raise ValueError("pushq: provide expires_at or expire_after_seconds, not both")
     return _prune(
         task_id=task_id,
         url=url,
@@ -159,11 +190,13 @@ def _task_create_wire(
         headers=headers,
         body_base64=base64.b64encode(body).decode() if body is not None else None,
         json_body=_jsonable(json_body),
-        schedule_time=schedule,
+        schedule_time=_iso(schedule_time),
         delay_seconds=delay_seconds,
         dispatch_deadline_seconds=dispatch_deadline_seconds,
         retry=retry.to_wire() if retry else None,
         create_queue=_create_queue_wire(create_queue),
+        expires_at=_iso(expires_at),
+        expire_after_seconds=expire_after_seconds,
     )
 
 
@@ -190,7 +223,8 @@ def _batch_wire(tasks: Iterable[Dict[str, Any]],
         json_body=t.get("json_body"), schedule_time=t.get("schedule_time"),
         delay_seconds=t.get("delay_seconds"),
         dispatch_deadline_seconds=t.get("dispatch_deadline_seconds"),
-        retry=t.get("retry"),
+        retry=t.get("retry"), expires_at=t.get("expires_at"),
+        expire_after_seconds=t.get("expire_after_seconds"),
     ) for t in tasks]
     return _prune(tasks=wire, create_queue=_create_queue_wire(create_queue))
 
@@ -270,8 +304,14 @@ class Pushq:
         retry: Optional[Retry] = None,
         target: Optional[Target] = None,
         dead_letter_queue: Optional[str] = None,
+        rate_limit_override: OverrideArg = UNSET,
     ) -> Queue:
-        wire = _queue_config_wire(rate_limits, retry, target, dead_letter_queue, state)
+        """Change only the fields given. ``rate_limit_override`` sets a
+        temporary rate (``RateLimitOverride``); ``None`` clears it. Changing
+        ``rate_limits`` during an override changes only the base rate.
+        ``state="running"`` (like ``resume_queue``) also ends a Retry-After
+        cooldown."""
+        wire = _patch_wire(rate_limits, retry, target, dead_letter_queue, state, rate_limit_override)
         return Queue.from_wire(self._req("PATCH", f"/v1/queues/{_seg(name)}", json=wire))
 
     def list_queues(
@@ -295,6 +335,7 @@ class Pushq:
         return Queue.from_wire(self._req("POST", f"/v1/queues/{_seg(name)}:pause"))
 
     def resume_queue(self, name: str) -> Queue:
+        """Resume a paused queue; also ends a Retry-After cooldown early."""
         return Queue.from_wire(self._req("POST", f"/v1/queues/{_seg(name)}:resume"))
 
     def purge_queue(self, name: str) -> Queue:
@@ -323,15 +364,23 @@ class Pushq:
         task_id: Optional[str] = None,
         retry: Optional[Retry] = None,
         create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        expires_at: Optional[Union[datetime, str]] = None,
+        expire_after_seconds: Optional[float] = None,
     ) -> Task:
         """Enqueue a task. With ``create_queue``, a queue that doesn't exist
         yet is created from that config first; an existing queue is used
-        unchanged (the config is ignored)."""
+        unchanged (the config is ignored).
+
+        ``expires_at`` (or ``expire_after_seconds`` from now): a task that
+        hasn't started a delivery by then is never delivered; it goes to the
+        dead-letter queue (reason ``expired``) or ends in state ``expired``.
+        It must be after the scheduled time."""
         wire = _task_create_wire(
             task_id=task_id, url=url, path=path, method=method, headers=headers,
             body=body, json_body=json_body, schedule_time=schedule_time,
             delay_seconds=delay_seconds, dispatch_deadline_seconds=dispatch_deadline_seconds,
             retry=retry, create_queue=create_queue,
+            expires_at=expires_at, expire_after_seconds=expire_after_seconds,
         )
         return Task.from_wire(self._req("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire))
 
@@ -429,6 +478,21 @@ class AsyncPushq:
     async def get_queue(self, name: str) -> Queue:
         return Queue.from_wire(await self._req("GET", f"/v1/queues/{_seg(name)}"))
 
+    async def patch_queue(
+        self,
+        name: str,
+        *,
+        state: Optional[str] = None,
+        rate_limits: Optional[RateLimits] = None,
+        retry: Optional[Retry] = None,
+        target: Optional[Target] = None,
+        dead_letter_queue: Optional[str] = None,
+        rate_limit_override: OverrideArg = UNSET,
+    ) -> Queue:
+        """See ``Pushq.patch_queue``."""
+        wire = _patch_wire(rate_limits, retry, target, dead_letter_queue, state, rate_limit_override)
+        return Queue.from_wire(await self._req("PATCH", f"/v1/queues/{_seg(name)}", json=wire))
+
     async def pause_queue(self, name: str) -> Queue:
         return Queue.from_wire(await self._req("POST", f"/v1/queues/{_seg(name)}:pause"))
 
@@ -453,6 +517,8 @@ class AsyncPushq:
             delay_seconds=kwargs.get("delay_seconds"),
             dispatch_deadline_seconds=kwargs.get("dispatch_deadline_seconds"),
             retry=kwargs.get("retry"), create_queue=kwargs.get("create_queue"),
+            expires_at=kwargs.get("expires_at"),
+            expire_after_seconds=kwargs.get("expire_after_seconds"),
         )
         return Task.from_wire(await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire))
 
@@ -492,4 +558,4 @@ class AsyncPushq:
         return [Attempt.from_wire(a) for a in w.get("attempts", [])]
 
 
-__all__ = ["Pushq", "AsyncPushq", "PushqError"]
+__all__ = ["Pushq", "AsyncPushq", "PushqError", "UNSET"]

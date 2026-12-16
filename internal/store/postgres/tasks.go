@@ -25,7 +25,8 @@ func taskCols(view store.View) string {
 	}
 	return `t.id, t.queue_id, q.name, t.task_id, t.state, t.url, t.method, ` + headers + `, ` + body + `,
 t.dispatch_deadline_ms, t.retry_override, t.schedule_time, t.created_at, t.first_attempt_at, t.finished_at,
-t.dispatch_count, t.response_count, t.lease_token, t.lease_expires_at, t.last_attempt_at, t.last_status, t.last_error`
+t.dispatch_count, t.response_count, t.lease_token, t.lease_expires_at, t.last_attempt_at, t.last_status, t.last_error,
+t.expires_at, t.end_reason, t.retry_after_retries`
 }
 
 func scanTask(r rowScanner) (store.Task, error) {
@@ -34,13 +35,19 @@ func scanTask(r rowScanner) (store.Task, error) {
 	var body []byte
 	var deadlineMS int64
 	var sched, created time.Time
-	var firstAt, finishedAt, leaseExp, lastAt sql.NullTime
+	var firstAt, finishedAt, leaseExp, lastAt, expiresAt sql.NullTime
 	var lastStatus sql.NullInt64
+	var endReason sql.NullString
 	err := r.Scan(&t.PK, &t.QueueID, &t.Queue, &t.ID, &t.State, &t.URL, &t.Method, &headers, &body,
 		&deadlineMS, &retryOverride, &sched, &created, &firstAt, &finishedAt,
-		&t.DispatchCount, &t.ResponseCount, &leaseToken, &leaseExp, &lastAt, &lastStatus, &lastError)
+		&t.DispatchCount, &t.ResponseCount, &leaseToken, &leaseExp, &lastAt, &lastStatus, &lastError,
+		&expiresAt, &endReason, &t.RetryAfterRetries)
 	if err != nil {
 		return t, err
+	}
+	t.ExpiresAt = scanNullableTime(expiresAt)
+	if t.State == store.TaskFailed && endReason.String == store.EndReasonExpired {
+		t.State = store.TaskExpired
 	}
 	if headers.Valid && headers.String != "" {
 		if err := json.Unmarshal([]byte(headers.String), &t.Headers); err != nil {
@@ -131,10 +138,10 @@ func insertTask(ctx context.Context, tx *sql.Tx, ref queueRef, t store.NewTask, 
 		return 0, err
 	}
 	args := []any{ref.id, t.ID, t.URL, t.Method, headers, t.Body,
-		t.DispatchDeadline.Milliseconds(), override, t.ScheduleTime.UTC(), created}
+		t.DispatchDeadline.Milliseconds(), override, t.ScheduleTime.UTC(), created, nullableTime(t.ExpiresAt)}
 	const q = `INSERT INTO tasks (queue_id, task_id, url, method, headers, body,
-		dispatch_deadline_ms, retry_override, schedule_time, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`
+		dispatch_deadline_ms, retry_override, schedule_time, created_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`
 
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+spName); err != nil {
 		return 0, err
@@ -236,6 +243,7 @@ func (s *Store) CreateTasks(ctx context.Context, ts []store.NewTask, now time.Ti
 			URL: t.URL, Method: t.Method, Headers: t.Headers, Body: t.Body,
 			DispatchDeadline: t.DispatchDeadline, RetryOverride: t.RetryOverride,
 			ScheduleTime: t.ScheduleTime.UTC(), CreatedAt: created,
+			ExpiresAt: utcPtr(t.ExpiresAt),
 		}}
 		if cur, ok := earliest[t.Queue]; !ok || t.ScheduleTime.Before(cur) {
 			earliest[t.Queue] = t.ScheduleTime
@@ -282,12 +290,17 @@ func (s *Store) ListTasks(ctx context.Context, opts store.ListTasksOpts) ([]stor
 		WHERE q.name=$1 AND ` + notPurged
 	args := []any{opts.Queue}
 	n := 1
-	if opts.State != "" {
+	switch opts.State {
+	case "":
+		query += ` AND t.state != 'deleted'`
+	case store.TaskExpired:
+		query += ` AND t.state = 'failed' AND t.end_reason = 'expired'`
+	case store.TaskFailed:
+		query += ` AND t.state = 'failed' AND t.end_reason IS NULL`
+	default:
 		n++
 		query += fmt.Sprintf(` AND t.state = $%d`, n)
 		args = append(args, string(opts.State))
-	} else {
-		query += ` AND t.state != 'deleted'`
 	}
 	if opts.IDPrefix != "" {
 		n++
@@ -369,8 +382,9 @@ func (s *Store) ForceRun(ctx context.Context, queue, taskID string, now time.Tim
 	var pk int64
 	var state string
 	var createdAt time.Time
-	err = tx.QueryRowContext(ctx, `SELECT id, state, created_at FROM tasks WHERE queue_id=$1 AND task_id=$2 FOR UPDATE`,
-		ref.id, taskID).Scan(&pk, &state, &createdAt)
+	var expiresAt sql.NullTime
+	err = tx.QueryRowContext(ctx, `SELECT id, state, created_at, expires_at FROM tasks WHERE queue_id=$1 AND task_id=$2 FOR UPDATE`,
+		ref.id, taskID).Scan(&pk, &state, &createdAt, &expiresAt)
 	if err == sql.ErrNoRows {
 		return store.Task{}, store.ErrNotFound
 	}
@@ -382,6 +396,9 @@ func (s *Store) ForceRun(ctx context.Context, queue, taskID string, now time.Tim
 	}
 	switch store.TaskState(state) {
 	case store.TaskPending:
+		if expiresAt.Valid && !expiresAt.Time.After(now) {
+			return store.Task{}, fmt.Errorf("task has expired: %w", store.ErrFailedPrecondition)
+		}
 	case store.TaskLeased:
 		return store.Task{}, fmt.Errorf("task is currently dispatched: %w", store.ErrFailedPrecondition)
 	default:
@@ -410,7 +427,7 @@ func (s *Store) ListAttempts(ctx context.Context, queue, taskID string) ([]store
 	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.task_pk, a.queue_id, a.attempt_number,
 		a.dispatch_time, a.response_time, a.response_status, a.error_kind, a.error_snippet, a.duration_ms
 		FROM task_attempts a JOIN tasks t ON t.id = a.task_pk JOIN queues q ON q.id = t.queue_id
-		WHERE q.name=$1 AND t.task_id=$2 ORDER BY a.attempt_number DESC LIMIT 1000`, queue, taskID)
+		WHERE q.name=$1 AND t.task_id=$2 ORDER BY a.attempt_number DESC, a.id DESC LIMIT 1000`, queue, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -494,6 +511,7 @@ c AS (
   SELECT x.id FROM b JOIN queues bq ON bq.id = b.queue_id CROSS JOIN LATERAL (
     SELECT t.id FROM tasks t
     WHERE t.queue_id = b.queue_id AND t.state = 'pending' AND t.schedule_time <= $%d
+      AND (t.expires_at IS NULL OR t.expires_at > $%d)
       AND (bq.purged_at IS NULL OR t.created_at > bq.purged_at)
     ORDER BY t.schedule_time LIMIT b.n
     FOR UPDATE SKIP LOCKED
@@ -507,7 +525,7 @@ UPDATE tasks t SET state='leased',
 FROM c, queues q
 WHERE t.id = c.id AND q.id = t.queue_id
 RETURNING `+taskCols(store.ViewFull),
-		strings.Join(values, ","), nowIdx, tokIdx, nowIdx, graceIdx, nowIdx)
+		strings.Join(values, ","), nowIdx, nowIdx, tokIdx, nowIdx, graceIdx, nowIdx)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -556,6 +574,7 @@ func (s *Store) ClaimTaskForRun(ctx context.Context, now time.Time, leaseToken s
 		first_attempt_at = COALESCE(t.first_attempt_at, $2::timestamptz)
 		FROM queues q
 		WHERE t.id = $4 AND t.state='pending' AND q.id = t.queue_id AND q.state != 'disabled'
+		AND (t.expires_at IS NULL OR t.expires_at > $2::timestamptz)
 		AND `+notPurged+`
 		RETURNING `+taskCols(store.ViewFull),
 		leaseToken, now.UTC(), leaseGrace.Seconds(), taskPK)
@@ -576,7 +595,8 @@ func (s *Store) ClaimTaskForRun(ctx context.Context, now time.Time, leaseToken s
 func (s *Store) NextPending(ctx context.Context, queueID int64, now time.Time) (*time.Time, error) {
 	var next sql.NullTime
 	err := s.db.QueryRowContext(ctx, `SELECT MIN(t.schedule_time) FROM tasks t JOIN queues q ON q.id=t.queue_id
-		WHERE t.queue_id=$1 AND t.state='pending' AND `+notPurged, queueID).Scan(&next)
+		WHERE t.queue_id=$1 AND t.state='pending' AND (t.expires_at IS NULL OR t.expires_at > $2) AND `+notPurged,
+		queueID, now.UTC()).Scan(&next)
 	if err != nil {
 		return nil, err
 	}
@@ -620,8 +640,15 @@ func (s *Store) FinishAttempt(ctx context.Context, now time.Time, taskPK int64, 
 	case store.OutcomeFailed:
 		res, err = tx.ExecContext(ctx, `UPDATE tasks t SET state='failed', finished_at=$1, `+common+fence,
 			now.UTC(), respInc, att.DispatchTime.UTC(), lastStatus, lastErr, taskPK, leaseToken)
+	case store.OutcomeExpired:
+		res, err = tx.ExecContext(ctx, `UPDATE tasks t SET state='failed', end_reason='expired', finished_at=$1, `+common+fence,
+			now.UTC(), respInc, att.DispatchTime.UTC(), lastStatus, lastErr, taskPK, leaseToken)
 	case store.OutcomeRetry:
-		res, err = tx.ExecContext(ctx, `UPDATE tasks t SET state='pending', schedule_time=$1, `+common+fence,
+		uncounted := ``
+		if att.Uncounted {
+			uncounted = `dispatch_count = t.dispatch_count - 1, retry_after_retries = t.retry_after_retries + 1, `
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE tasks t SET state='pending', schedule_time=$1, `+uncounted+common+fence,
 			nextSchedule.UTC(), respInc, att.DispatchTime.UTC(), lastStatus, lastErr, taskPK, leaseToken)
 	default:
 		return false, fmt.Errorf("unknown outcome %d", outcome)
@@ -667,6 +694,38 @@ func (s *Store) ListExpiredLeases(ctx context.Context, now time.Time, limit int)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListExpiredPending(ctx context.Context, now time.Time, limit int) ([]store.Task, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskCols(store.ViewFull)+`
+		FROM tasks t JOIN queues q ON q.id=t.queue_id
+		WHERE t.state='pending' AND t.expires_at IS NOT NULL AND t.expires_at <= $1 AND `+notPurged+`
+		ORDER BY t.expires_at LIMIT $2`, now.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ExpireTask(ctx context.Context, now time.Time, taskPK int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks t SET state='failed', end_reason='expired', finished_at=$1
+		WHERE t.id=$2 AND t.state='pending' AND t.expires_at IS NOT NULL AND t.expires_at <= $1
+		AND t.created_at > COALESCE((SELECT q.purged_at FROM queues q WHERE q.id = t.queue_id), 'epoch'::timestamptz)`,
+		now.UTC(), taskPK)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) CleanupTerminal(ctx context.Context, now time.Time, succeededTTL, failedTTL, dedupWindow time.Duration, limit int) (int64, error) {
@@ -719,4 +778,12 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+func utcPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
 }

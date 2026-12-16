@@ -3,6 +3,7 @@ package api
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blissfulrays/pushq/internal/api/types"
 	"github.com/blissfulrays/pushq/internal/store"
@@ -27,11 +28,11 @@ func TestQueuePutHourlyRateLimit(t *testing.T) {
 		t.Fatalf("effective burst = %d, want 1", b)
 	}
 
-	resp := queueToResponse(store.Queue{RateLimits: rl})
+	resp := queueToResponse(store.Queue{RateLimits: rl}, time.Now())
 	if resp.RateLimits.MaxDispatchesPerHour == nil || *resp.RateLimits.MaxDispatchesPerHour != 1800 {
 		t.Fatalf("response per_hour = %v", resp.RateLimits.MaxDispatchesPerHour)
 	}
-	if resp := queueToResponse(store.Queue{RateLimits: store.DefaultRateLimits()}); resp.RateLimits.MaxDispatchesPerHour != nil {
+	if resp := queueToResponse(store.Queue{RateLimits: store.DefaultRateLimits()}, time.Now()); resp.RateLimits.MaxDispatchesPerHour != nil {
 		t.Fatalf("per-second queue reports per_hour %d", *resp.RateLimits.MaxDispatchesPerHour)
 	}
 }
@@ -55,7 +56,7 @@ func TestRateLimitsRequestConflicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rl := tc.rl
 			_, putErr := queuePutToUpsert("q", types.QueuePut{RateLimits: &rl})
-			_, patchErr := queuePatchToStore(types.QueuePatch{RateLimits: &rl})
+			_, patchErr := queuePatchToStore(types.QueuePatch{RateLimits: &rl}, time.Now())
 			for kind, err := range map[string]error{"PUT": putErr, "PATCH": patchErr} {
 				switch {
 				case tc.want == "" && err != nil:
@@ -70,7 +71,7 @@ func TestRateLimitsRequestConflicts(t *testing.T) {
 
 func TestPatchRateLimitModes(t *testing.T) {
 	apply := func(start store.RateLimits, rl types.RateLimits) (store.RateLimits, error) {
-		p, err := queuePatchToStore(types.QueuePatch{RateLimits: &rl})
+		p, err := queuePatchToStore(types.QueuePatch{RateLimits: &rl}, time.Now())
 		if err != nil {
 			return start, err
 		}

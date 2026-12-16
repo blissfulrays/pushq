@@ -12,6 +12,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,8 +52,10 @@ type LeaderElector interface {
 }
 
 type doneMsg struct {
-	queueID  int64
-	cooldown time.Time // zero unless the target asked us to back off
+	queueID int64
+	// queue is the stored queue after a 429/503 changed its throttle state
+	// (cooldown, rate override); nil otherwise.
+	queue *store.Queue
 }
 
 type Dispatcher struct {
@@ -318,7 +321,7 @@ func (d *Dispatcher) ensure(ctx context.Context, queueID int64) *queueState {
 	if len(cfgs) == 0 {
 		return nil
 	}
-	qs := newQueueState(cfgs[0])
+	qs := newQueueState(cfgs[0], d.clock.Now())
 	qs.inflight = d.inflightByQueue[queueID]
 	d.queues[queueID] = qs
 	d.byName[cfgs[0].Name] = qs
@@ -368,7 +371,7 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev store.Event) {
 			d.dropQueue(qs)
 			return
 		}
-		qs.applyConfig(cfgs[0])
+		qs.applyConfig(cfgs[0], now)
 		// Purge or resume can change what is pending; refresh precisely.
 		next, err := d.st.NextPending(ctx, qs.cfg.ID, now)
 		if err == nil {
@@ -406,8 +409,10 @@ func (d *Dispatcher) handleDone(msg doneMsg) {
 		return
 	}
 	qs.inflight = d.inflightByQueue[msg.queueID]
-	if msg.cooldown.After(qs.cooldown) {
-		qs.cooldown = msg.cooldown
+	// Adopt the throttled snapshot unless a newer config (e.g. a :resume
+	// that ended the cooldown) has been loaded since.
+	if msg.queue != nil && msg.queue.ConfigVersion >= qs.cfg.ConfigVersion {
+		qs.applyConfig(*msg.queue, now)
 	}
 	d.h.update(qs, now)
 }
@@ -557,13 +562,13 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 		seen[s.QueueID] = true
 		qs, ok := d.queues[s.QueueID]
 		if !ok {
-			qs = newQueueState(cfg)
+			qs = newQueueState(cfg, now)
 			qs.inflight = d.inflightByQueue[s.QueueID]
 			d.queues[s.QueueID] = qs
 			d.byName[cfg.Name] = qs
 		} else {
 			delete(d.byName, qs.cfg.Name)
-			qs.applyConfig(cfg)
+			qs.applyConfig(cfg, now)
 			d.byName[cfg.Name] = qs
 		}
 		if s.NextSchedule != nil {
@@ -585,6 +590,86 @@ func (d *Dispatcher) reconcile(ctx context.Context) {
 }
 
 func (d *Dispatcher) sweep(ctx context.Context, now time.Time) {
+	d.sweepLeases(ctx, now)
+	d.expireTasks(ctx, now)
+}
+
+// queueConfigs resolves queue configs by ID, from the scheduler's cache
+// where it can.
+func (d *Dispatcher) queueConfigs(ctx context.Context, ids map[int64]bool) (map[int64]store.Queue, error) {
+	cfgByID := map[int64]store.Queue{}
+	var need []int64
+	for id := range ids {
+		if qs, ok := d.queues[id]; ok {
+			cfgByID[id] = qs.cfg
+		} else {
+			need = append(need, id)
+		}
+	}
+	if len(need) > 0 {
+		cfgs, err := d.st.GetQueuesByID(ctx, need)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cfgs {
+			cfgByID[c.ID] = c
+		}
+	}
+	return cfgByID, nil
+}
+
+// expireBatches caps one sweep's expiry work; the rest waits for the next.
+const expireBatches = 10
+
+// expireTasks ends pending tasks whose expires_at has passed (claims never
+// pick them up) and dead-letters them when the queue has a DLQ.
+func (d *Dispatcher) expireTasks(ctx context.Context, now time.Time) {
+	for i := 0; i < expireBatches; i++ {
+		tasks, err := d.st.ListExpiredPending(ctx, now, 500)
+		if err != nil {
+			d.log.Error("list expired tasks", "err", err)
+			return
+		}
+		if len(tasks) == 0 {
+			return
+		}
+		ids := map[int64]bool{}
+		for _, t := range tasks {
+			ids[t.QueueID] = true
+		}
+		cfgByID, err := d.queueConfigs(ctx, ids)
+		if err != nil {
+			d.log.Error("expire load configs", "err", err)
+			return
+		}
+		for _, t := range tasks {
+			ok, err := d.st.ExpireTask(ctx, now, t.PK)
+			if err != nil {
+				d.log.Error("expire task", "queue", t.Queue, "task", t.ID, "err", err)
+				continue
+			}
+			if !ok {
+				continue
+			}
+			d.met.TasksExpired.Inc()
+			if q, found := cfgByID[t.QueueID]; found && q.DeadLetterQueue != "" {
+				d.deadLetter(ctx, t, q, deadLetterInfo{finalStatus: lastStatusText(t), reason: store.EndReasonExpired}, now)
+			}
+		}
+		if len(tasks) < 500 {
+			return
+		}
+	}
+}
+
+func lastStatusText(t store.Task) string {
+	if t.LastStatus != 0 {
+		return strconv.Itoa(t.LastStatus)
+	}
+	return ""
+}
+
+func (d *Dispatcher) sweepLeases(ctx context.Context, now time.Time) {
 	expired, err := d.st.ListExpiredLeases(ctx, now, 500)
 	if err != nil {
 		d.log.Error("sweep leases", "err", err)
@@ -631,7 +716,7 @@ func (d *Dispatcher) sweep(ctx context.Context, now time.Time) {
 		}
 		// The dispatch may well have happened (crashed worker) — counting
 		// it preserves max_attempts semantics; at-least-once same as GCP.
-		d.finishFailure(t, cfg, att, 0, nil, now, false)
+		d.finishFailure(t, cfg, att, response{}, now, false)
 	}
 }
 

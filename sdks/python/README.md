@@ -69,6 +69,48 @@ pq.create_task("tenants/acme", path="/hooks/sync", json_body=payload,
                                         target=Target(base_url="https://api.example.com")))
 ```
 
+### Rate-limited downstream APIs
+
+When the API you call answers `429`/`503` with `Retry-After`, the queue stops
+new deliveries for a while (a cooldown) and retries the same task when it
+ends. Let long cooldowns through and keep them from using up attempts:
+
+```python
+from pushq import RateLimitOverride
+
+pq.upsert_queue(
+    "instagram/1784/private_replies",
+    rate_limits=RateLimits(max_dispatches_per_hour=500, min_dispatches_per_hour=50),
+    retry=Retry(max_cooldown_seconds=3600, retry_after_counts_as_attempt=False),
+    target=Target(base_url="https://api.example.com"),
+)
+
+# Slow a queue down for 6 hours, then go back to its base rate…
+pq.patch_queue("instagram/1784/private_replies",
+               rate_limit_override=RateLimitOverride(max_dispatches_per_hour=250,
+                                                     expires_in_seconds=21600))
+# …or clear the override now (None clears; leaving it out changes nothing).
+pq.patch_queue("instagram/1784/private_replies", rate_limit_override=None)
+
+q = pq.get_queue("instagram/1784/private_replies")
+print(q.cooldown_until, q.effective_rate_limits.max_dispatches_per_hour)
+pq.resume_queue("instagram/1784/private_replies")  # also ends a cooldown early
+```
+
+Your handler can also halve the rate itself by adding `Pushq-Rate-Factor: 0.5`
+to its 429/503 response.
+
+### Expiring tasks
+
+A task that hasn't started a delivery by its expiry is never delivered: it
+goes to the dead-letter queue (reason `expired`) or ends in state `expired`.
+
+```python
+pq.create_task("instagram/1784/private_replies", path="/reply",
+               json_body={"comment_id": "c1"}, expire_after_seconds=7 * 86400)
+# or expires_at=datetime(...); batch items take the same keys.
+```
+
 `AsyncPushq` mirrors the same surface with `async`/`await`.
 
 ## Verify deliveries (FastAPI)

@@ -21,6 +21,7 @@ type Metrics struct {
 	RetriesTotal     prometheus.Counter
 	DeadLettered     prometheus.Counter
 	LeasesExpired    prometheus.Counter
+	TasksExpired     prometheus.Counter
 	Inflight         prometheus.Gauge
 	ActiveQueues     prometheus.Gauge
 }
@@ -43,11 +44,12 @@ func New() *Metrics {
 		RetriesTotal:  prometheus.NewCounter(prometheus.CounterOpts{Name: "pushq_task_retries_total", Help: "Attempts that were rescheduled for retry."}),
 		DeadLettered:  prometheus.NewCounter(prometheus.CounterOpts{Name: "pushq_tasks_dead_lettered_total", Help: "Tasks copied to a dead-letter queue."}),
 		LeasesExpired: prometheus.NewCounter(prometheus.CounterOpts{Name: "pushq_leases_expired_total", Help: "Leases reclaimed by the sweeper."}),
+		TasksExpired:  prometheus.NewCounter(prometheus.CounterOpts{Name: "pushq_tasks_expired_total", Help: "Tasks that reached expires_at before their next delivery."}),
 		Inflight:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "pushq_dispatch_inflight", Help: "Dispatches currently in flight."}),
 		ActiveQueues:  prometheus.NewGauge(prometheus.GaugeOpts{Name: "pushq_active_queues", Help: "Queues tracked by the scheduler."}),
 	}
 	reg.MustRegister(m.DispatchTotal, m.DispatchErrors, m.DispatchDuration, m.ClaimedTotal,
-		m.RetriesTotal, m.DeadLettered, m.LeasesExpired, m.Inflight, m.ActiveQueues,
+		m.RetriesTotal, m.DeadLettered, m.LeasesExpired, m.TasksExpired, m.Inflight, m.ActiveQueues,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

@@ -151,8 +151,29 @@ func queuePutToUpsert(name string, p types.QueuePut) (store.QueueUpsert, error) 
 		if p.RateLimits.MaxConcurrentDispatches != nil {
 			u.RateLimits.MaxConcurrentDispatches = *p.RateLimits.MaxConcurrentDispatches
 		}
+		if p.RateLimits.MinDispatchesPerSecond != nil {
+			u.RateLimits.MinDispatchesPerSecond = *p.RateLimits.MinDispatchesPerSecond
+		}
+		if p.RateLimits.MinDispatchesPerHour != nil {
+			u.RateLimits.MinDispatchesPerHour = *p.RateLimits.MinDispatchesPerHour
+		}
+		if p.RateLimits.OverrideDurationSeconds != nil {
+			u.RateLimits.OverrideDuration = secondsToDuration(*p.RateLimits.OverrideDurationSeconds)
+		}
 	}
 	if p.Retry != nil {
+		if err := checkQueueRetryRequest(p.Retry); err != nil {
+			return u, err
+		}
+		if p.Retry.MaxCooldownSeconds != nil {
+			u.Retry.MaxCooldown = secondsToDuration(*p.Retry.MaxCooldownSeconds)
+		}
+		if p.Retry.RetryAfterCountsAsAttempt != nil {
+			u.Retry.RetryAfterUncounted = !*p.Retry.RetryAfterCountsAsAttempt
+		}
+		if p.Retry.MaxRetryAfterRetries != nil {
+			u.Retry.MaxRetryAfterRetries = *p.Retry.MaxRetryAfterRetries
+		}
 		if p.Retry.MaxAttempts != nil {
 			u.Retry.MaxAttempts = *p.Retry.MaxAttempts
 		}
@@ -198,8 +219,20 @@ const maxDispatchesPerHour = 10000 * 3600
 // one request. max_dispatches_per_hour replaces both the per-second rate and
 // the burst: a custom burst would let a queue exceed the hourly limit.
 func checkRateLimitsRequest(rl *types.RateLimits) error {
+	if rl.MinDispatchesPerHour != nil && rl.MaxDispatchesPerSecond != nil {
+		return errf("rate_limits.min_dispatches_per_hour cannot be combined with max_dispatches_per_second; use min_dispatches_per_second")
+	}
+	if rl.MinDispatchesPerHour != nil && rl.MinDispatchesPerSecond != nil {
+		return errf("rate_limits.min_dispatches_per_hour cannot be combined with min_dispatches_per_second")
+	}
+	if rl.OverrideDurationSeconds != nil && (*rl.OverrideDurationSeconds < 1 || *rl.OverrideDurationSeconds > maxOverrideSeconds) {
+		return errf("rate_limits.override_duration_seconds must be in [1, %d]", maxOverrideSeconds)
+	}
 	if rl.MaxDispatchesPerHour == nil {
 		return nil
+	}
+	if rl.MinDispatchesPerSecond != nil {
+		return errf("rate_limits.max_dispatches_per_hour cannot be combined with min_dispatches_per_second; use min_dispatches_per_hour")
 	}
 	if rl.MaxDispatchesPerSecond != nil {
 		return errf("rate_limits.max_dispatches_per_hour cannot be combined with max_dispatches_per_second")
@@ -213,11 +246,54 @@ func checkRateLimitsRequest(rl *types.RateLimits) error {
 	return nil
 }
 
+// maxOverrideSeconds caps how long a rate override lasts: 30 days.
+const maxOverrideSeconds = 30 * 24 * 3600
+
+// maxCooldownSeconds caps retry.max_cooldown_seconds: 24 hours, as long as
+// a Retry-After header is honored.
+const maxCooldownSeconds = 86400
+
+// maxRetryAfterRetries caps retry.max_retry_after_retries.
+const maxRetryAfterRetries = 10000
+
+// checkQueueRetryRequest range-checks the queue-only retry fields as sent
+// (so a negative or fractional value is not silently rounded).
+func checkQueueRetryRequest(r *types.QueueRetry) error {
+	if v := r.MaxCooldownSeconds; v != nil && (*v < 0 || *v > maxCooldownSeconds) {
+		return errf("retry.max_cooldown_seconds must be in [0, %d]", maxCooldownSeconds)
+	}
+	if v := r.MaxRetryAfterRetries; v != nil && (*v < 1 || *v > maxRetryAfterRetries) {
+		return errf("retry.max_retry_after_retries must be in [1, %d]", maxRetryAfterRetries)
+	}
+	return nil
+}
+
 func validateUpsert(u store.QueueUpsert) error {
 	if err := validQueueName(u.Name); err != nil {
 		return err
 	}
 	rl := u.RateLimits
+	if rl.MaxDispatchesPerHour != 0 && rl.MinDispatchesPerSecond != 0 {
+		return errf("rate_limits.min_dispatches_per_second cannot be set on a queue that uses max_dispatches_per_hour; use min_dispatches_per_hour")
+	}
+	if rl.MaxDispatchesPerHour == 0 && rl.MinDispatchesPerHour != 0 {
+		return errf("rate_limits.min_dispatches_per_hour can only be set on a queue that uses max_dispatches_per_hour; use min_dispatches_per_second")
+	}
+	if rl.MinDispatchesPerHour < 0 || rl.MinDispatchesPerHour > maxDispatchesPerHour {
+		return errf("rate_limits.min_dispatches_per_hour must be in [1, %d]", maxDispatchesPerHour)
+	}
+	if rl.MinDispatchesPerSecond < 0 || rl.MinDispatchesPerSecond > 10000 {
+		return errf("rate_limits.min_dispatches_per_second must be in (0, 10000]")
+	}
+	if rl.OverrideDuration < 0 || rl.OverrideDuration > maxOverrideSeconds*time.Second {
+		return errf("rate_limits.override_duration_seconds must be in [1, %d]", maxOverrideSeconds)
+	}
+	if u.Retry.MaxCooldown < 0 || u.Retry.MaxCooldown > maxCooldownSeconds*time.Second {
+		return errf("retry.max_cooldown_seconds must be in [0, %d]", maxCooldownSeconds)
+	}
+	if u.Retry.MaxRetryAfterRetries < 1 || u.Retry.MaxRetryAfterRetries > maxRetryAfterRetries {
+		return errf("retry.max_retry_after_retries must be in [1, %d]", maxRetryAfterRetries)
+	}
 	if rl.MaxDispatchesPerHour != 0 {
 		if rl.MaxDispatchesPerHour < 1 || rl.MaxDispatchesPerHour > maxDispatchesPerHour {
 			return errf("rate_limits.max_dispatches_per_hour must be in [1, %d]", maxDispatchesPerHour)
@@ -261,7 +337,7 @@ func validateUpsert(u store.QueueUpsert) error {
 	return nil
 }
 
-func queuePatchToStore(p types.QueuePatch) (store.QueuePatch, error) {
+func queuePatchToStore(p types.QueuePatch, now time.Time) (store.QueuePatch, error) {
 	var sp store.QueuePatch
 	if p.State != nil {
 		st := store.QueueState(*p.State)
@@ -278,8 +354,26 @@ func queuePatchToStore(p types.QueuePatch) (store.QueuePatch, error) {
 		sp.MaxDispatchesPerHour = p.RateLimits.MaxDispatchesPerHour
 		sp.MaxBurstSize = p.RateLimits.MaxBurstSize
 		sp.MaxConcurrentDispatches = p.RateLimits.MaxConcurrentDispatches
+		sp.MinDispatchesPerHour = p.RateLimits.MinDispatchesPerHour
+		sp.MinDispatchesPerSecond = p.RateLimits.MinDispatchesPerSecond
+		if p.RateLimits.OverrideDurationSeconds != nil {
+			d := secondsToDuration(*p.RateLimits.OverrideDurationSeconds)
+			sp.OverrideDuration = &d
+		}
 	}
 	if p.Retry != nil {
+		if err := checkQueueRetryRequest(p.Retry); err != nil {
+			return sp, err
+		}
+		if p.Retry.MaxCooldownSeconds != nil {
+			d := secondsToDuration(*p.Retry.MaxCooldownSeconds)
+			sp.RetryMaxCooldown = &d
+		}
+		if p.Retry.RetryAfterCountsAsAttempt != nil {
+			uncounted := !*p.Retry.RetryAfterCountsAsAttempt
+			sp.RetryAfterUncounted = &uncounted
+		}
+		sp.RetryMaxRetryAfterRetries = p.Retry.MaxRetryAfterRetries
 		sp.RetryMaxAttempts = p.Retry.MaxAttempts
 		if p.Retry.MaxRetryDurationSeconds != nil {
 			d := secondsToDuration(*p.Retry.MaxRetryDurationSeconds)
@@ -305,11 +399,100 @@ func queuePatchToStore(p types.QueuePatch) (store.QueuePatch, error) {
 		sp.SigningSecret = p.Target.SigningSecret
 	}
 	sp.DeadLetterQueue = p.DeadLetterQueue
+	if p.RateLimitOverride.Present {
+		if p.RateLimitOverride.Value == nil {
+			sp.ClearRateOverride = true
+		} else {
+			o, err := rateOverrideFromDTO(*p.RateLimitOverride.Value, now)
+			if err != nil {
+				return sp, err
+			}
+			sp.RateOverride = &o
+			sp.ValidateOverride = validateOverrideMode
+		}
+	}
 	return sp, nil
 }
 
-func queueToResponse(q store.Queue) types.QueueResponse {
-	return types.QueueResponse{
+// rateOverrideFromDTO checks a rate_limit_override on its own; whether its
+// unit matches the queue is checked against the merged config
+// (validateOverrideMode).
+func rateOverrideFromDTO(d types.RateLimitOverride, now time.Time) (store.RateOverride, error) {
+	o := store.RateOverride{Source: store.OverrideSourceAPI}
+	switch {
+	case d.MaxDispatchesPerHour != nil && d.MaxDispatchesPerSecond != nil:
+		return o, errf("rate_limit_override: give max_dispatches_per_hour or max_dispatches_per_second, not both")
+	case d.MaxDispatchesPerHour != nil:
+		if d.MaxBurstSize != nil {
+			return o, errf("rate_limit_override.max_burst_size cannot be combined with max_dispatches_per_hour")
+		}
+		n := *d.MaxDispatchesPerHour
+		if n < 1 || n > maxDispatchesPerHour {
+			return o, errf("rate_limit_override.max_dispatches_per_hour must be in [1, %d]", maxDispatchesPerHour)
+		}
+		o.MaxDispatchesPerHour = n
+		o.MaxDispatchesPerSecond = float64(n) / 3600
+	case d.MaxDispatchesPerSecond != nil:
+		r := *d.MaxDispatchesPerSecond
+		if !(r > 0 && r <= 10000) {
+			return o, errf("rate_limit_override.max_dispatches_per_second must be in (0, 10000]")
+		}
+		o.MaxDispatchesPerSecond = r
+		if d.MaxBurstSize != nil {
+			if *d.MaxBurstSize < 0 || *d.MaxBurstSize > 10000 {
+				return o, errf("rate_limit_override.max_burst_size must be in [0, 10000] (0 = auto)")
+			}
+			o.MaxBurstSize = *d.MaxBurstSize
+		}
+	default:
+		return o, errf("rate_limit_override needs max_dispatches_per_hour or max_dispatches_per_second (or null to clear it)")
+	}
+	switch {
+	case d.ExpiresInSeconds != nil && d.ExpiresAt != nil:
+		return o, errf("rate_limit_override: give expires_in_seconds or expires_at, not both")
+	case d.ExpiresInSeconds != nil:
+		if s := *d.ExpiresInSeconds; s < 1 || s > maxOverrideSeconds {
+			return o, errf("rate_limit_override.expires_in_seconds must be in [1, %d]", maxOverrideSeconds)
+		}
+		o.ExpiresAt = now.Add(secondsToDuration(*d.ExpiresInSeconds)).UTC()
+	case d.ExpiresAt != nil:
+		if !d.ExpiresAt.After(now) {
+			return o, errf("rate_limit_override.expires_at must be in the future")
+		}
+		if d.ExpiresAt.After(now.Add(maxOverrideSeconds * time.Second)) {
+			return o, errf("rate_limit_override.expires_at must be at most %d seconds ahead", maxOverrideSeconds)
+		}
+		o.ExpiresAt = d.ExpiresAt.UTC()
+	default:
+		return o, errf("rate_limit_override needs expires_in_seconds or expires_at")
+	}
+	return o, nil
+}
+
+// validateOverrideMode requires the override in the queue's unit (after the
+// same PATCH's rate_limits changes).
+func validateOverrideMode(u store.QueueUpsert, o store.RateOverride) error {
+	hourlyQueue := u.RateLimits.MaxDispatchesPerHour > 0
+	switch {
+	case hourlyQueue && o.MaxDispatchesPerHour == 0:
+		return errf("this queue uses max_dispatches_per_hour; give rate_limit_override.max_dispatches_per_hour")
+	case !hourlyQueue && o.MaxDispatchesPerHour > 0:
+		return errf("this queue uses max_dispatches_per_second; give rate_limit_override.max_dispatches_per_second")
+	}
+	return nil
+}
+
+func queueToResponse(q store.Queue, now time.Time) types.QueueResponse {
+	var minPerHour *int
+	if q.RateLimits.MaxDispatchesPerHour > 0 {
+		n := q.RateLimits.MinDispatchesPerHour
+		if n == 0 {
+			n = 1
+		}
+		minPerHour = &n
+	}
+	eff := q.EffectiveRateLimits(now)
+	resp := types.QueueResponse{
 		Name:  q.Name,
 		State: string(q.State),
 		RateLimits: types.RateLimitsResponse{
@@ -317,13 +500,25 @@ func queueToResponse(q store.Queue) types.QueueResponse {
 			MaxDispatchesPerHour:    perHourOrNil(q.RateLimits.MaxDispatchesPerHour),
 			MaxBurstSize:            q.RateLimits.EffectiveBurst(),
 			MaxConcurrentDispatches: q.RateLimits.MaxConcurrentDispatches,
+			MinDispatchesPerSecond:  q.RateLimits.FloorPerSecond(),
+			MinDispatchesPerHour:    minPerHour,
+			OverrideDurationSeconds: durationToSeconds(q.RateLimits.ResolvedOverrideDuration()),
+		},
+		EffectiveRateLimits: types.EffectiveRateLimits{
+			MaxDispatchesPerSecond:  eff.MaxDispatchesPerSecond,
+			MaxDispatchesPerHour:    perHourOrNil(eff.MaxDispatchesPerHour),
+			MaxBurstSize:            eff.EffectiveBurst(),
+			MaxConcurrentDispatches: eff.MaxConcurrentDispatches,
 		},
 		Retry: types.RetryResponse{
-			MaxAttempts:             q.Retry.MaxAttempts,
-			MaxRetryDurationSeconds: durationToSeconds(q.Retry.MaxRetryDuration),
-			MinBackoffSeconds:       durationToSeconds(q.Retry.MinBackoff),
-			MaxBackoffSeconds:       durationToSeconds(q.Retry.MaxBackoff),
-			MaxDoublings:            q.Retry.MaxDoublings,
+			MaxAttempts:               q.Retry.MaxAttempts,
+			MaxRetryDurationSeconds:   durationToSeconds(q.Retry.MaxRetryDuration),
+			MinBackoffSeconds:         durationToSeconds(q.Retry.MinBackoff),
+			MaxBackoffSeconds:         durationToSeconds(q.Retry.MaxBackoff),
+			MaxDoublings:              q.Retry.MaxDoublings,
+			MaxCooldownSeconds:        durationToSeconds(q.Retry.MaxCooldown),
+			RetryAfterCountsAsAttempt: !q.Retry.RetryAfterUncounted,
+			MaxRetryAfterRetries:      q.Retry.ResolvedMaxRetryAfterRetries(),
 		},
 		Target: types.TargetResponse{
 			BaseURL:          q.Target.BaseURL,
@@ -337,6 +532,28 @@ func queueToResponse(q store.Queue) types.QueueResponse {
 		UpdatedAt:       q.UpdatedAt,
 		TaskCount:       q.TaskCount,
 	}
+	if o := q.ActiveOverride(now); o != nil {
+		ov := types.RateLimitOverrideResponse{
+			MaxDispatchesPerSecond: o.MaxDispatchesPerSecond,
+			MaxDispatchesPerHour:   perHourOrNil(o.MaxDispatchesPerHour),
+			MaxBurstSize:           eff.EffectiveBurst(),
+			ExpiresAt:              o.ExpiresAt,
+			Source:                 o.Source,
+		}
+		resp.RateLimitOverride = &ov
+	}
+	th := q.Throttle
+	if q.CoolingDown(now) {
+		until := *th.CooldownUntil
+		resp.CooldownUntil = &until
+	}
+	if th.CooldownUntil != nil && th.CooldownStartedAt != nil {
+		resp.LastCooldown = &types.Cooldown{
+			Status: th.CooldownStatus, TaskID: th.CooldownTaskID,
+			StartedAt: *th.CooldownStartedAt, Until: *th.CooldownUntil,
+		}
+	}
+	return resp
 }
 
 func retryOverrideFromDTO(r *types.Retry) (*store.RetryOverride, error) {
@@ -486,6 +703,32 @@ func taskCreateToNewTask(queue string, dto types.TaskCreate, limits config.Limit
 		return t, errf("schedule_time is more than %s ahead", limits.MaxScheduleAhead)
 	}
 
+	if dto.ExpiresAt != nil && dto.ExpireAfterSeconds != nil {
+		return t, errf("provide expires_at or expire_after_seconds, not both")
+	}
+	var expiresAt time.Time
+	switch {
+	case dto.ExpiresAt != nil:
+		expiresAt = dto.ExpiresAt.UTC()
+		if !expiresAt.After(now) {
+			return t, errf("expires_at must be in the future")
+		}
+	case dto.ExpireAfterSeconds != nil:
+		if s := *dto.ExpireAfterSeconds; !(s > 0) || s > maxDelaySeconds {
+			return t, errf("expire_after_seconds must be in (0, %.0f]", float64(maxDelaySeconds))
+		}
+		expiresAt = now.Add(secondsToDuration(*dto.ExpireAfterSeconds))
+	}
+	if !expiresAt.IsZero() {
+		if !expiresAt.After(t.ScheduleTime) {
+			return t, errf("expires_at must be after the task's scheduled time (%s)", t.ScheduleTime.Format(time.RFC3339Nano))
+		}
+		if expiresAt.After(now.Add(maxDelaySeconds * time.Second)) {
+			return t, errf("expires_at must be at most %.0f seconds ahead", float64(maxDelaySeconds))
+		}
+		t.ExpiresAt = &expiresAt
+	}
+
 	if dto.DispatchDeadlineSecond != nil {
 		d := secondsToDuration(*dto.DispatchDeadlineSecond)
 		if d < 15*time.Second || d > 30*time.Minute {
@@ -524,6 +767,7 @@ func taskToResponse(t store.Task) types.TaskResponse {
 		Retry:                   retryOverrideToDTO(t.RetryOverride),
 		DispatchCount:           t.DispatchCount, ResponseCount: t.ResponseCount,
 		FirstAttemptAt: t.FirstAttemptAt, FinishedAt: t.FinishedAt,
+		ExpiresAt: t.ExpiresAt, RetryAfterRetries: t.RetryAfterRetries,
 	}
 	if len(t.Body) > 0 {
 		resp.BodyBase64 = base64.StdEncoding.EncodeToString(t.Body)

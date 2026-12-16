@@ -176,3 +176,49 @@ def test_hourly_rate_limit(server):
     q = pq.patch_queue("py-hourly", rate_limits=RateLimits(max_dispatches_per_second=4))
     assert q.rate_limits.max_dispatches_per_hour is None
     assert q.rate_limits.max_dispatches_per_second == 4
+
+
+def test_cooldown_override_and_expiry_fields(server):
+    from pushq import RateLimitOverride
+
+    pq = Pushq(f"http://127.0.0.1:{PORT}")
+    q = pq.upsert_queue("py-ig/1/dm",
+                        rate_limits=RateLimits(max_dispatches_per_hour=500, min_dispatches_per_hour=50,
+                                               override_duration_seconds=7200),
+                        retry=Retry(max_cooldown_seconds=3600, retry_after_counts_as_attempt=False,
+                                    max_retry_after_retries=20),
+                        target=Target(base_url=server["receiver_url"]))
+    assert q.rate_limits.min_dispatches_per_hour == 50
+    assert q.rate_limits.override_duration_seconds == 7200
+    assert q.retry.max_cooldown_seconds == 3600
+    assert q.retry.retry_after_counts_as_attempt is False
+    assert q.retry.max_retry_after_retries == 20
+    assert q.cooldown_until is None and q.rate_limit_override is None
+    assert q.effective_rate_limits.max_dispatches_per_hour == 500
+
+    q = pq.patch_queue("py-ig/1/dm", rate_limit_override=RateLimitOverride(
+        max_dispatches_per_hour=250, expires_in_seconds=21600))
+    assert q.rate_limit_override.max_dispatches_per_hour == 250
+    assert q.rate_limit_override.source == "api"
+    assert q.effective_rate_limits.max_dispatches_per_hour == 250
+    q = pq.patch_queue("py-ig/1/dm", rate_limits=RateLimits(max_dispatches_per_hour=800))
+    assert q.rate_limits.max_dispatches_per_hour == 800
+    assert q.effective_rate_limits.max_dispatches_per_hour == 250
+    assert pq.get_queue("py-ig/1/dm").rate_limit_override is not None
+    q = pq.patch_queue("py-ig/1/dm", rate_limit_override=None)
+    assert q.rate_limit_override is None
+    assert q.effective_rate_limits.max_dispatches_per_hour == 800
+
+    pq.pause_queue("py-ig/1/dm")
+    t = pq.create_task("py-ig/1/dm", path="/exp", expire_after_seconds=0.3)
+    assert t.expires_at is not None
+    res = pq.create_tasks("py-ig/1/dm", [{"path": "/exp", "expire_after_seconds": 600},
+                                         {"path": "/exp", "expire_after_seconds": -1}])
+    assert res[0].task.expires_at is not None
+    assert res[1].error.code == "invalid_argument"
+    with pytest.raises(PushqError) as e:
+        pq.create_task("py-ig/1/dm", path="/exp", expires_at="2020-01-01T00:00:00Z")
+    assert e.value.status == 400
+    wait_for(lambda: pq.get_task("py-ig/1/dm", t.id).state == "expired", what="expiry")
+    assert pq.queue_stats("py-ig/1/dm").expired == 1
+    assert [x.id for x in pq.list_tasks("py-ig/1/dm", state="expired").items] == [t.id]

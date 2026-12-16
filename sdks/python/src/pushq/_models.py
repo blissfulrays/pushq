@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Union
 
 _ISO_RE = re.compile(r"^(.*?)(?:\.(\d+))?([+-]\d{2}:\d{2})$")
 
@@ -31,12 +31,20 @@ class RateLimits:
     setting it switches the queue to hourly mode; setting
     ``max_dispatches_per_second`` switches it back. On a returned queue it is
     set only in hourly mode, and ``max_dispatches_per_second`` is derived from it.
+
+    ``min_dispatches_per_hour`` / ``min_dispatches_per_second`` are the floor
+    a ``Pushq-Rate-Factor`` response header can lower the rate to (use the one
+    matching the queue's mode; default 1 per hour). ``override_duration_seconds``
+    is how long a rate factor's override lasts (default 21600, 6 hours).
     """
 
     max_dispatches_per_second: Optional[float] = None
     max_burst_size: Optional[int] = None
     max_concurrent_dispatches: Optional[int] = None
     max_dispatches_per_hour: Optional[int] = None
+    min_dispatches_per_second: Optional[float] = None
+    min_dispatches_per_hour: Optional[int] = None
+    override_duration_seconds: Optional[float] = None
 
     def to_wire(self) -> Dict[str, Any]:
         return _prune(
@@ -44,18 +52,108 @@ class RateLimits:
             max_dispatches_per_hour=self.max_dispatches_per_hour,
             max_burst_size=self.max_burst_size,
             max_concurrent_dispatches=self.max_concurrent_dispatches,
+            min_dispatches_per_second=self.min_dispatches_per_second,
+            min_dispatches_per_hour=self.min_dispatches_per_hour,
+            override_duration_seconds=self.override_duration_seconds,
+        )
+
+    @classmethod
+    def from_wire(cls, w: Optional[Dict[str, Any]]) -> "RateLimits":
+        w = w or {}
+        return cls(
+            max_dispatches_per_second=w.get("max_dispatches_per_second"),
+            max_burst_size=w.get("max_burst_size"),
+            max_concurrent_dispatches=w.get("max_concurrent_dispatches"),
+            max_dispatches_per_hour=w.get("max_dispatches_per_hour"),
+            min_dispatches_per_second=w.get("min_dispatches_per_second"),
+            min_dispatches_per_hour=w.get("min_dispatches_per_hour"),
+            override_duration_seconds=w.get("override_duration_seconds"),
+        )
+
+
+@dataclass
+class RateLimitOverride:
+    """A temporary rate that replaces the queue's base rate until it expires.
+
+    Set it with ``patch_queue(name, rate_limit_override=RateLimitOverride(...))``
+    and clear it with ``rate_limit_override=None``. Give the rate in the
+    queue's own unit (``max_dispatches_per_hour`` on an hourly queue,
+    ``max_dispatches_per_second`` and optionally ``max_burst_size`` otherwise)
+    and either ``expires_in_seconds`` or ``expires_at``.
+
+    On a returned queue, ``expires_at`` is set and ``source`` says who set it:
+    ``"api"`` (a PATCH) or ``"response"`` (a ``Pushq-Rate-Factor`` header).
+    """
+
+    max_dispatches_per_second: Optional[float] = None
+    max_dispatches_per_hour: Optional[int] = None
+    max_burst_size: Optional[int] = None
+    expires_in_seconds: Optional[float] = None
+    expires_at: Optional[Union[datetime, str]] = None
+    source: Optional[str] = None
+
+    def to_wire(self) -> Dict[str, Any]:
+        return _prune(
+            max_dispatches_per_second=self.max_dispatches_per_second,
+            max_dispatches_per_hour=self.max_dispatches_per_hour,
+            max_burst_size=self.max_burst_size,
+            expires_in_seconds=self.expires_in_seconds,
+            expires_at=_iso(self.expires_at),
+        )
+
+    @classmethod
+    def from_wire(cls, w: Optional[Dict[str, Any]]) -> Optional["RateLimitOverride"]:
+        if not w:
+            return None
+        return cls(
+            max_dispatches_per_second=w.get("max_dispatches_per_second"),
+            max_dispatches_per_hour=w.get("max_dispatches_per_hour"),
+            max_burst_size=w.get("max_burst_size"),
+            expires_at=_dt(w.get("expires_at")),
+            source=w.get("source"),
+        )
+
+
+@dataclass
+class Cooldown:
+    """The 429/503 response with Retry-After that set a queue's cooldown."""
+
+    status: int
+    task_id: Optional[str]
+    started_at: Optional[datetime]
+    until: Optional[datetime]
+
+    @classmethod
+    def from_wire(cls, w: Optional[Dict[str, Any]]) -> Optional["Cooldown"]:
+        if not w:
+            return None
+        return cls(
+            status=w.get("status", 0),
+            task_id=w.get("task_id"),
+            started_at=_dt(w.get("started_at")),
+            until=_dt(w.get("until")),
         )
 
 
 @dataclass
 class Retry:
-    """GCP Cloud Tasks retry semantics. On a task, any subset overrides the queue config."""
+    """GCP Cloud Tasks retry semantics. On a task, any subset overrides the queue config.
+
+    The Retry-After settings apply to queues only (a task's retry override
+    doesn't take them): ``max_cooldown_seconds`` caps how long a 429/503 with
+    Retry-After stops the queue (0-86400, default 30);
+    ``retry_after_counts_as_attempt=False`` stops those retries from using up
+    ``max_attempts``; ``max_retry_after_retries`` then caps them (default 100).
+    """
 
     max_attempts: Optional[int] = None
     max_retry_duration_seconds: Optional[float] = None
     min_backoff_seconds: Optional[float] = None
     max_backoff_seconds: Optional[float] = None
     max_doublings: Optional[int] = None
+    max_cooldown_seconds: Optional[float] = None
+    retry_after_counts_as_attempt: Optional[bool] = None
+    max_retry_after_retries: Optional[int] = None
 
     def to_wire(self) -> Dict[str, Any]:
         return _prune(
@@ -64,6 +162,9 @@ class Retry:
             min_backoff_seconds=self.min_backoff_seconds,
             max_backoff_seconds=self.max_backoff_seconds,
             max_doublings=self.max_doublings,
+            max_cooldown_seconds=self.max_cooldown_seconds,
+            retry_after_counts_as_attempt=self.retry_after_counts_as_attempt,
+            max_retry_after_retries=self.max_retry_after_retries,
         )
 
     @classmethod
@@ -76,6 +177,9 @@ class Retry:
             min_backoff_seconds=w.get("min_backoff_seconds"),
             max_backoff_seconds=w.get("max_backoff_seconds"),
             max_doublings=w.get("max_doublings"),
+            max_cooldown_seconds=w.get("max_cooldown_seconds"),
+            retry_after_counts_as_attempt=w.get("retry_after_counts_as_attempt"),
+            max_retry_after_retries=w.get("max_retry_after_retries"),
         )
 
 
@@ -110,20 +214,23 @@ class Queue:
     purged_at: Optional[datetime]
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
+    rate_limit_override: Optional[RateLimitOverride] = None
+    """The temporary rate in force, or None."""
+    effective_rate_limits: Optional[RateLimits] = None
+    """What dispatching uses now: the override while active, else rate_limits."""
+    cooldown_until: Optional[datetime] = None
+    """While a Retry-After cooldown runs, no new deliveries start before this."""
+    last_cooldown: Optional[Cooldown] = None
+    """The response that set the current or most recent cooldown."""
 
     @classmethod
     def from_wire(cls, w: Dict[str, Any]) -> "Queue":
-        rl = w.get("rate_limits") or {}
         tg = w.get("target") or {}
+        eff = w.get("effective_rate_limits")
         return cls(
             name=w["name"],
             state=w["state"],
-            rate_limits=RateLimits(
-                max_dispatches_per_second=rl.get("max_dispatches_per_second"),
-                max_burst_size=rl.get("max_burst_size"),
-                max_concurrent_dispatches=rl.get("max_concurrent_dispatches"),
-                max_dispatches_per_hour=rl.get("max_dispatches_per_hour"),
-            ),
+            rate_limits=RateLimits.from_wire(w.get("rate_limits")),
             retry=Retry.from_wire(w.get("retry")) or Retry(),
             target_base_url=tg.get("base_url"),
             target_method=tg.get("method"),
@@ -133,6 +240,10 @@ class Queue:
             purged_at=_dt(w.get("purged_at")),
             created_at=_dt(w.get("created_at")),
             updated_at=_dt(w.get("updated_at")),
+            rate_limit_override=RateLimitOverride.from_wire(w.get("rate_limit_override")),
+            effective_rate_limits=RateLimits.from_wire(eff) if eff else None,
+            cooldown_until=_dt(w.get("cooldown_until")),
+            last_cooldown=Cooldown.from_wire(w.get("last_cooldown")),
         )
 
 
@@ -151,6 +262,9 @@ class QueueStats:
     dispatched_last_1h: int
     errors_last_1h: int
     last_purge: Optional[datetime]
+    expired: int = 0
+    expired_last_1m: int = 0
+    expired_last_1h: int = 0
 
     @classmethod
     def from_wire(cls, w: Dict[str, Any]) -> "QueueStats":
@@ -168,6 +282,9 @@ class QueueStats:
             dispatched_last_1h=w.get("dispatched_last_1h", 0),
             errors_last_1h=w.get("errors_last_1h", 0),
             last_purge=_dt(w.get("last_purge")),
+            expired=w.get("expired", 0),
+            expired_last_1m=w.get("expired_last_1m", 0),
+            expired_last_1h=w.get("expired_last_1h", 0),
         )
 
 
@@ -196,6 +313,10 @@ class Task:
     first_attempt_at: Optional[datetime]
     finished_at: Optional[datetime]
     last_attempt: Optional[LastAttempt]
+    expires_at: Optional[datetime] = None
+    """Never delivered from this time on (state "expired")."""
+    retry_after_retries: int = 0
+    """Retries after 429/503 Retry-After that didn't count as attempts."""
 
     @classmethod
     def from_wire(cls, w: Dict[str, Any]) -> "Task":
@@ -223,6 +344,8 @@ class Task:
             )
             if la
             else None,
+            expires_at=_dt(w.get("expires_at")),
+            retry_after_retries=w.get("retry_after_retries", 0),
         )
 
 
@@ -296,6 +419,15 @@ class QueueConfig:
             target=self.target.to_wire() if self.target else None,
             dead_letter_queue=self.dead_letter_queue,
         )
+
+
+def _iso(v: Optional[Union[datetime, str]]) -> Optional[str]:
+    """A datetime as RFC 3339 (naive = UTC); strings pass through."""
+    if isinstance(v, datetime):
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=timezone.utc)
+        return v.isoformat()
+    return v
 
 
 def _prune(**kwargs: Any) -> Dict[str, Any]:

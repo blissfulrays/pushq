@@ -22,20 +22,41 @@ import (
 const (
 	errSnippetCap  = 4096
 	drainCap       = 256 << 10
-	maxCooldown    = 30 * time.Second
 	finishTimeout  = 15 * time.Second
 	maxRetryAfterH = 24 * time.Hour
 )
+
+// RateFactorHeader is the response header (on a 429/503) that asks pushq to
+// slow the queue down: the rate in force is multiplied by it (0 < f < 1).
+const RateFactorHeader = "Pushq-Rate-Factor"
+
+// Dead-letter reasons (X-Pushq-Deadletter-Reason). An ordinary failure
+// carries no reason header, as before.
+const (
+	deadLetterExpired         = store.EndReasonExpired
+	deadLetterRetryAfterLimit = "retry_after_limit"
+)
+
+// response is what a failed attempt's HTTP response tells the dispatcher.
+type response struct {
+	status     int
+	retryAfter *time.Duration // parsed Retry-After on a 429/503
+	factor     float64        // Pushq-Rate-Factor on a 429/503; 0 = none
+}
+
+func (r response) throttled() bool {
+	return r.status == http.StatusTooManyRequests || r.status == http.StatusServiceUnavailable
+}
 
 // worker performs one dispatch attempt end to end. Runs on its own goroutine;
 // must not touch loop-owned state.
 func (d *Dispatcher) worker(t store.Task, q store.Queue) {
 	defer d.workerWG.Done()
 
-	att, status, retryAfter, success := d.attempt(t, q)
+	att, resp, success := d.attempt(t, q)
 	now := d.clock.Now()
 
-	var cooldown time.Time
+	var snap *store.Queue
 	if success {
 		ctx, cancel := context.WithTimeout(context.Background(), finishTimeout)
 		ok, err := d.st.FinishAttempt(ctx, now, t.PK, t.LeaseToken, att, store.OutcomeSucceeded, time.Time{})
@@ -50,16 +71,16 @@ func (d *Dispatcher) worker(t store.Task, q store.Queue) {
 		// retries; fail it now (queue-level config can still be fixed, so
 		// those errors keep retrying).
 		permanent := att.ErrorKind == store.ErrKindConfig && httpheader.Check(t.Headers) != nil
-		cooldown = d.finishFailure(t, q, att, status, retryAfter, now, permanent)
+		snap = d.finishFailure(t, q, att, resp, now, permanent)
 	}
 
 	// Must not be dropped: inflight accounting is loop-owned and only this
 	// message releases the slot.
-	d.doneCh <- doneMsg{queueID: t.QueueID, cooldown: cooldown}
+	d.doneCh <- doneMsg{queueID: t.QueueID, queue: snap}
 }
 
 // attempt executes the HTTP request and returns the recorded attempt.
-func (d *Dispatcher) attempt(t store.Task, q store.Queue) (att store.Attempt, status int, retryAfter *time.Duration, success bool) {
+func (d *Dispatcher) attempt(t store.Task, q store.Queue) (att store.Attempt, resp response, success bool) {
 	start := d.clock.Now()
 	att = store.Attempt{
 		TaskPK: t.PK, QueueID: t.QueueID, Number: t.DispatchCount, DispatchTime: start,
@@ -72,12 +93,12 @@ func (d *Dispatcher) attempt(t store.Task, q store.Queue) (att store.Attempt, st
 		att.Duration = d.clock.Since(start)
 		d.met.DispatchTotal.WithLabelValues("error").Inc()
 		d.met.DispatchErrors.WithLabelValues(att.ErrorKind).Inc()
-		return att, 0, nil, false
+		return att, response{}, false
 	}
 
 	ctx, cancel := context.WithTimeout(d.workerCtx, t.DispatchDeadline)
 	defer cancel()
-	resp, err := d.client.Do(req.WithContext(ctx))
+	httpResp, err := d.client.Do(req.WithContext(ctx))
 	elapsed := d.clock.Since(start)
 	att.Duration = elapsed
 
@@ -87,31 +108,32 @@ func (d *Dispatcher) attempt(t store.Task, q store.Queue) (att store.Attempt, st
 		d.met.DispatchTotal.WithLabelValues("error").Inc()
 		d.met.DispatchErrors.WithLabelValues(att.ErrorKind).Inc()
 		d.met.DispatchDuration.Observe(elapsed.Seconds())
-		return att, 0, nil, false
+		return att, response{}, false
 	}
 	defer func() {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, drainCap))
-		resp.Body.Close()
+		io.Copy(io.Discard, io.LimitReader(httpResp.Body, drainCap))
+		httpResp.Body.Close()
 	}()
 
 	respTime := d.clock.Now()
 	att.ResponseTime = &respTime
-	att.ResponseStatus = resp.StatusCode
-	status = resp.StatusCode
-	success = status >= 200 && status < 300
+	att.ResponseStatus = httpResp.StatusCode
+	resp.status = httpResp.StatusCode
+	success = resp.status >= 200 && resp.status < 300
 	d.met.DispatchDuration.Observe(elapsed.Seconds())
-	d.met.DispatchTotal.WithLabelValues(codeClass(status)).Inc()
+	d.met.DispatchTotal.WithLabelValues(codeClass(resp.status)).Inc()
 
 	if !success {
 		att.ErrorKind = store.ErrKindNon2xx
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, errSnippetCap))
+		snippet, _ := io.ReadAll(io.LimitReader(httpResp.Body, errSnippetCap))
 		att.ErrorSnippet = string(snippet)
 		d.met.DispatchErrors.WithLabelValues(att.ErrorKind).Inc()
-		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
-			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), d.clock.Now())
+		if resp.throttled() {
+			resp.retryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), d.clock.Now())
+			resp.factor = parseRateFactor(httpResp.Header.Get(RateFactorHeader))
 		}
 	}
-	return att, status, retryAfter, success
+	return att, resp, success
 }
 
 func (d *Dispatcher) buildRequest(t store.Task, q store.Queue, now time.Time) (*http.Request, error) {
@@ -185,73 +207,157 @@ func resolveURL(t store.Task, q store.Queue) (string, error) {
 	return t.URL, nil
 }
 
-// finishFailure applies retry semantics after a failed attempt and returns a
-// queue cooldown when the target asked us to back off. Shared by workers and
-// the lease sweeper.
-func (d *Dispatcher) finishFailure(t store.Task, q store.Queue, att store.Attempt, status int, retryAfter *time.Duration, now time.Time, permanent bool) time.Time {
+// finishFailure applies retry semantics after a failed attempt. Shared by
+// workers and the lease sweeper. When a 429/503 changed the queue's throttle
+// state (cooldown, rate override) it returns the stored queue, for the
+// scheduler to adopt.
+//
+// A 429/503 with Retry-After stops the queue for
+// cooldown = min(Retry-After, retry.max_cooldown) and retries the task when
+// the cooldown ends: its delay is max(cooldown, min(Retry-After,
+// max_backoff)), which with the default 30 s cap is exactly the old rule.
+// With retry.retry_after_counts_as_attempt=false the response gives its
+// attempt back (up to max_retry_after_retries times).
+func (d *Dispatcher) finishFailure(t store.Task, q store.Queue, att store.Attempt, resp response, now time.Time, permanent bool) *store.Queue {
 	rc := t.RetryOverride.Merge(q.Retry)
 	attempts := t.DispatchCount
+	withRetryAfter := resp.throttled() && resp.retryAfter != nil
+	uncounted := withRetryAfter && rc.RetryAfterUncounted
+	counted := attempts // attempts that count toward max_attempts
+	if uncounted {
+		counted--
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), finishTimeout)
 	defer cancel()
 
-	if permanent || Exhausted(rc, attempts, t.FirstAttemptAt, now) {
-		ok, err := d.st.FinishAttempt(ctx, now, t.PK, t.LeaseToken, att, store.OutcomeFailed, time.Time{})
+	// Out of retries (or a permanent error): fail. As before, such a
+	// response does not cool the queue down.
+	if permanent || Exhausted(rc, counted, t.FirstAttemptAt, now) {
+		d.fail(ctx, t, q, att, now, "")
+		return nil
+	}
+
+	var snap *store.Queue
+	cooldown := time.Duration(0)
+	if withRetryAfter {
+		cooldown = min(*resp.retryAfter, rc.MaxCooldown)
+	}
+	if resp.throttled() && (cooldown > 0 || resp.factor > 0) {
+		in := store.ThrottleInput{
+			Now: now, DispatchedAt: att.DispatchTime, Status: resp.status, TaskID: t.ID, Factor: resp.factor,
+		}
+		if cooldown > 0 {
+			in.CooldownUntil = now.Add(cooldown)
+		}
+		tq, err := d.st.Throttle(ctx, q.ID, in)
 		if err != nil {
-			d.log.Error("finish attempt", "queue", t.Queue, "task", t.ID, "err", err)
-			return time.Time{}
+			d.log.Error("throttle queue", "queue", t.Queue, "task", t.ID, "err", err)
+		} else {
+			snap = &tq
+			q = tq
 		}
-		if ok {
-			d.log.Info("task failed permanently", "queue", t.Queue, "task", t.ID,
-				"attempts", attempts, "last_status", status, "error", att.ErrorKind)
-			if q.DeadLetterQueue != "" {
-				d.deadLetter(ctx, t, q, att, now)
+	}
+
+	if uncounted && t.RetryAfterRetries >= rc.ResolvedMaxRetryAfterRetries() {
+		d.fail(ctx, t, q, att, now, deadLetterRetryAfterLimit)
+		return snap
+	}
+
+	backoff := Backoff(rc, counted)
+	if withRetryAfter && *resp.retryAfter > 0 {
+		backoff = max(cooldown, min(*resp.retryAfter, rc.MaxBackoff))
+	}
+	next := now.Add(backoff)
+	var cooldownEnd time.Time
+	if q.Throttle.CooldownUntil != nil {
+		cooldownEnd = *q.Throttle.CooldownUntil
+	}
+	if withRetryAfter && cooldownEnd.After(next) {
+		// Other responses extended the cooldown: retry when it ends.
+		next = cooldownEnd
+	}
+
+	// Expire instead of scheduling an attempt that could not start before
+	// expires_at (the queue's cooldown holds every delivery until it ends).
+	if t.ExpiresAt != nil {
+		start := next
+		if cooldownEnd.After(start) {
+			start = cooldownEnd
+		}
+		if !start.Before(*t.ExpiresAt) {
+			ok, err := d.st.FinishAttempt(ctx, now, t.PK, t.LeaseToken, att, store.OutcomeExpired, time.Time{})
+			if err != nil {
+				d.log.Error("finish attempt", "queue", t.Queue, "task", t.ID, "err", err)
+				return snap
 			}
+			if ok {
+				d.met.TasksExpired.Inc()
+				d.log.Info("task expired before its next attempt", "queue", t.Queue, "task", t.ID,
+					"next_attempt", start, "expires_at", *t.ExpiresAt)
+				if q.DeadLetterQueue != "" {
+					d.deadLetter(ctx, t, q, deadLetterInfo{finalStatus: attemptStatus(att), reason: deadLetterExpired}, now)
+				}
+			}
+			return snap
 		}
-		return time.Time{}
 	}
 
-	backoff := Backoff(rc, attempts)
-	var cooldown time.Time
-	if retryAfter != nil && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) {
-		ra := *retryAfter
-		if ra > rc.MaxBackoff {
-			ra = rc.MaxBackoff
-		}
-		if ra > 0 {
-			backoff = ra
-		}
-		cd := *retryAfter
-		if cd > maxCooldown {
-			cd = maxCooldown
-		}
-		cooldown = now.Add(cd)
-	}
-
-	ok, err := d.st.FinishAttempt(ctx, now, t.PK, t.LeaseToken, att, store.OutcomeRetry, now.Add(backoff))
+	att.Uncounted = uncounted
+	ok, err := d.st.FinishAttempt(ctx, now, t.PK, t.LeaseToken, att, store.OutcomeRetry, next)
 	if err != nil {
 		d.log.Error("finish attempt", "queue", t.Queue, "task", t.ID, "err", err)
-		return time.Time{}
+		return snap
 	}
 	if ok {
 		d.met.RetriesTotal.Inc()
 	}
-	return cooldown
+	return snap
 }
 
-// deadLetter copies a permanently failed task into the queue's DLQ with
+// fail ends the task as failed and dead-letters it when the queue has a DLQ.
+func (d *Dispatcher) fail(ctx context.Context, t store.Task, q store.Queue, att store.Attempt, now time.Time, reason string) {
+	ok, err := d.st.FinishAttempt(ctx, now, t.PK, t.LeaseToken, att, store.OutcomeFailed, time.Time{})
+	if err != nil {
+		d.log.Error("finish attempt", "queue", t.Queue, "task", t.ID, "err", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	d.log.Info("task failed permanently", "queue", t.Queue, "task", t.ID,
+		"attempts", t.DispatchCount, "last_status", att.ResponseStatus, "error", att.ErrorKind, "reason", reason)
+	if q.DeadLetterQueue != "" {
+		d.deadLetter(ctx, t, q, deadLetterInfo{finalStatus: attemptStatus(att), reason: reason}, now)
+	}
+}
+
+func attemptStatus(att store.Attempt) string {
+	if att.ResponseStatus != 0 {
+		return strconv.Itoa(att.ResponseStatus)
+	}
+	return att.ErrorKind
+}
+
+type deadLetterInfo struct {
+	finalStatus string // X-Pushq-Deadletter-Final-Status; "" = omitted
+	reason      string // X-Pushq-Deadletter-Reason; "" = omitted (ordinary failure)
+}
+
+// deadLetter copies a task that failed or expired into the queue's DLQ with
 // provenance headers.
-func (d *Dispatcher) deadLetter(ctx context.Context, t store.Task, q store.Queue, att store.Attempt, now time.Time) {
+func (d *Dispatcher) deadLetter(ctx context.Context, t store.Task, q store.Queue, info deadLetterInfo, now time.Time) {
 	headers := map[string]string{}
 	for k, v := range t.Headers {
 		headers[k] = v
 	}
 	headers["X-Pushq-Deadletter-Source-Queue"] = store.DisplayQueueName(t.Queue)
 	headers["X-Pushq-Deadletter-Task-Id"] = t.ID
-	if att.ResponseStatus != 0 {
-		headers["X-Pushq-Deadletter-Final-Status"] = strconv.Itoa(att.ResponseStatus)
-	} else if att.ErrorKind != "" {
-		headers["X-Pushq-Deadletter-Final-Status"] = att.ErrorKind
+	if info.finalStatus != "" {
+		headers["X-Pushq-Deadletter-Final-Status"] = info.finalStatus
+	}
+	if info.reason != "" {
+		headers["X-Pushq-Deadletter-Reason"] = info.reason
 	}
 
 	_, err := d.st.CreateTask(ctx, store.NewTask{
@@ -330,4 +436,18 @@ func parseRetryAfter(v string, now time.Time) *time.Duration {
 		return &d
 	}
 	return nil
+}
+
+// parseRateFactor reads Pushq-Rate-Factor: a number strictly between 0 and 1.
+// Anything else is ignored (0).
+func parseRateFactor(v string) float64 {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || !(f > 0 && f < 1) {
+		return 0
+	}
+	return f
 }

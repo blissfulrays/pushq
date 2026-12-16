@@ -750,4 +750,6 @@ func Run(t *testing.T, factory Factory) {
 			t.Fatalf("wrong events: %v", kinds)
 		}
 	})
+
+	runThrottleAndExpiry(t, factory)
 }

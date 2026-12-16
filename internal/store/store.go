@@ -40,7 +40,14 @@ type Store interface {
 	CountQueues(ctx context.Context, opts ListQueuesOpts) (QueueStateCounts, error)
 	DeleteQueue(ctx context.Context, name string) error
 	// SetQueueState is used by pause/resume; disabled is set via PatchQueue.
+	// Setting running (resume) also ends a Retry-After cooldown, and moves
+	// the tasks it held (pending, last answered 429/503, scheduled inside
+	// the cooldown) to now.
 	SetQueueState(ctx context.Context, name string, state QueueState, now time.Time) (Queue, error)
+	// Throttle merges one 429/503 response into the queue's throttle state
+	// (ApplyThrottle) and returns the queue. ConfigVersion is bumped only
+	// when something changed.
+	Throttle(ctx context.Context, queueID int64, in ThrottleInput) (Queue, error)
 	PurgeQueue(ctx context.Context, name string, now time.Time) (Queue, error)
 	QueueStats(ctx context.Context, name, idPrefix string, now time.Time) (QueueStats, error)
 
@@ -61,11 +68,13 @@ type Store interface {
 	SeedDispatch(ctx context.Context) ([]QueueSeed, error)
 	// ClaimTasks atomically leases up to budget.N due pending tasks per
 	// queue, incrementing dispatch_count and stamping first_attempt_at.
+	// Tasks whose expires_at has passed are never claimed.
 	ClaimTasks(ctx context.Context, now time.Time, leaseToken string, leaseGrace time.Duration, budgets []ClaimBudget) ([]Task, error)
 	// ClaimTaskForRun leases one specific task regardless of schedule_time
 	// or queue pause state (still refuses disabled queues).
 	ClaimTaskForRun(ctx context.Context, now time.Time, leaseToken string, leaseGrace time.Duration, taskPK int64) (Task, bool, error)
-	// NextPending returns the min schedule_time among pending tasks.
+	// NextPending returns the min schedule_time among pending tasks that
+	// have not expired at now.
 	NextPending(ctx context.Context, queueID int64, now time.Time) (*time.Time, error)
 	// FinishAttempt records the attempt and applies the outcome, fenced on
 	// (taskPK, leaseToken, state=leased). Returns false when the fence
@@ -73,6 +82,12 @@ type Store interface {
 	// then discarded.
 	FinishAttempt(ctx context.Context, now time.Time, taskPK int64, leaseToken string, att Attempt, outcome Outcome, nextSchedule time.Time) (bool, error)
 	ListExpiredLeases(ctx context.Context, now time.Time, limit int) ([]Task, error)
+	// ListExpiredPending returns pending tasks whose expires_at has passed
+	// (full view, oldest expiry first).
+	ListExpiredPending(ctx context.Context, now time.Time, limit int) ([]Task, error)
+	// ExpireTask ends a pending task whose expires_at has passed as expired.
+	// False when it is no longer pending (claimed, deleted, purged).
+	ExpireTask(ctx context.Context, now time.Time, taskPK int64) (bool, error)
 	// CleanupTerminal hard-deletes terminal rows older than their TTL
 	// (floored by the dedup window). Returns rows deleted.
 	CleanupTerminal(ctx context.Context, now time.Time, succeededTTL, failedTTL, dedupWindow time.Duration, limit int) (int64, error)
