@@ -87,6 +87,9 @@ func New(baseURL, apiKey string, opts ...Option) *Client {
 // state; keeps a stored signing secret unless Target.ClearSigningSecret or a
 // new secret is set).
 func (c *Client) UpsertQueue(ctx context.Context, name string, cfg QueueConfig) (*Queue, error) {
+	if err := patchOnly(cfg); err != nil {
+		return nil, err
+	}
 	var out Queue
 	if err := c.do(ctx, "PUT", "/v1/queues/"+esc(name), queueConfigWire(cfg, ""), &out); err != nil {
 		return nil, err
@@ -95,6 +98,9 @@ func (c *Client) UpsertQueue(ctx context.Context, name string, cfg QueueConfig) 
 }
 
 func (c *Client) CreateQueue(ctx context.Context, name string, cfg QueueConfig) (*Queue, error) {
+	if err := patchOnly(cfg); err != nil {
+		return nil, err
+	}
 	body := queueConfigWire(cfg, "")
 	body["name"] = name
 	var out Queue
@@ -113,10 +119,16 @@ func (c *Client) GetQueue(ctx context.Context, name string) (*Queue, error) {
 }
 
 // PatchQueue updates only provided fields; state may be
-// "running"/"paused"/"disabled".
+// "running"/"paused"/"disabled" ("running" also ends a Retry-After cooldown).
+// cfg.RateLimitOverride sets a temporary rate and cfg.ClearRateLimitOverride
+// clears it; with neither, the override is left unchanged.
 func (c *Client) PatchQueue(ctx context.Context, name string, cfg QueueConfig, state string) (*Queue, error) {
+	body, err := patchWire(cfg, state)
+	if err != nil {
+		return nil, err
+	}
 	var out Queue
-	if err := c.do(ctx, "PATCH", "/v1/queues/"+esc(name), queueConfigWire(cfg, state), &out); err != nil {
+	if err := c.do(ctx, "PATCH", "/v1/queues/"+esc(name), body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -152,6 +164,8 @@ func (c *Client) PauseQueue(ctx context.Context, name string) (*Queue, error) {
 	return &out, nil
 }
 
+// ResumeQueue resumes a paused queue; it also ends a Retry-After cooldown
+// early.
 func (c *Client) ResumeQueue(ctx context.Context, name string) (*Queue, error) {
 	var out Queue
 	if err := c.do(ctx, "POST", "/v1/queues/"+esc(name)+":resume", nil, &out); err != nil {
@@ -182,6 +196,11 @@ func (c *Client) QueueStats(ctx context.Context, name, idPrefix string) (*QueueS
 // --- tasks ---
 
 func (c *Client) CreateTask(ctx context.Context, queue string, t TaskCreate) (*Task, error) {
+	if t.CreateQueue != nil {
+		if err := patchOnly(*t.CreateQueue); err != nil {
+			return nil, err
+		}
+	}
 	var out Task
 	if err := c.do(ctx, "POST", "/v1/queues/"+esc(queue)+"/tasks", taskCreateWire(t), &out); err != nil {
 		return nil, err
@@ -215,6 +234,9 @@ func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCrea
 	}
 	body := map[string]any{"tasks": wire}
 	if o.createQueue != nil {
+		if err := patchOnly(*o.createQueue); err != nil {
+			return nil, err
+		}
 		body["create_queue"] = queueConfigWire(*o.createQueue, "")
 	}
 	var out struct {
@@ -373,6 +395,27 @@ func queueConfigWire(cfg QueueConfig, state string) map[string]any {
 	return m
 }
 
+// patchOnly rejects the PATCH-only override fields on PUT/POST configs.
+func patchOnly(cfg QueueConfig) error {
+	if cfg.RateLimitOverride != nil || cfg.ClearRateLimitOverride {
+		return errors.New("pushq: RateLimitOverride and ClearRateLimitOverride are PatchQueue only")
+	}
+	return nil
+}
+
+func patchWire(cfg QueueConfig, state string) (map[string]any, error) {
+	m := queueConfigWire(cfg, state)
+	switch {
+	case cfg.RateLimitOverride != nil && cfg.ClearRateLimitOverride:
+		return nil, errors.New("pushq: set RateLimitOverride or ClearRateLimitOverride, not both")
+	case cfg.ClearRateLimitOverride:
+		m["rate_limit_override"] = nil // sent as JSON null: clear it
+	case cfg.RateLimitOverride != nil:
+		m["rate_limit_override"] = cfg.RateLimitOverride
+	}
+	return m, nil
+}
+
 func taskCreateWire(t TaskCreate) map[string]any {
 	m := map[string]any{}
 	set := func(k string, v any) { m[k] = v }
@@ -411,6 +454,12 @@ func taskCreateWire(t TaskCreate) map[string]any {
 	}
 	if t.Retry != nil {
 		set("retry", t.Retry)
+	}
+	if t.ExpiresAt != nil {
+		set("expires_at", t.ExpiresAt.UTC().Format(time.RFC3339Nano))
+	}
+	if t.ExpireAfterSeconds != nil {
+		set("expire_after_seconds", *t.ExpireAfterSeconds)
 	}
 	return m
 }

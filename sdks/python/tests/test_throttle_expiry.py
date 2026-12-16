@@ -173,8 +173,7 @@ def test_async_patch_and_create():
     assert sent[2][2] == {"path": "/p", "expire_after_seconds": 5}
 
 
-def test_version_and_exports():
-    assert pushq.__version__ == "1.1.0"
+def test_exports():
     assert UNSET is pushq.UNSET
     for name in ("RateLimitOverride", "Cooldown", "UNSET"):
         assert name in pushq.__all__

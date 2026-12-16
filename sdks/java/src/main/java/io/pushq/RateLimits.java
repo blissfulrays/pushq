@@ -22,6 +22,15 @@ public final class RateLimits {
     @JsonProperty("max_concurrent_dispatches")
     private Integer maxConcurrentDispatches;
 
+    @JsonProperty("min_dispatches_per_second")
+    private Double minDispatchesPerSecond;
+
+    @JsonProperty("min_dispatches_per_hour")
+    private Integer minDispatchesPerHour;
+
+    @JsonProperty("override_duration_seconds")
+    private Double overrideDurationSeconds;
+
     public RateLimits() {
     }
 
@@ -30,6 +39,9 @@ public final class RateLimits {
         this.maxDispatchesPerHour = b.maxDispatchesPerHour;
         this.maxBurstSize = b.maxBurstSize;
         this.maxConcurrentDispatches = b.maxConcurrentDispatches;
+        this.minDispatchesPerSecond = b.minDispatchesPerSecond;
+        this.minDispatchesPerHour = b.minDispatchesPerHour;
+        this.overrideDurationSeconds = b.overrideDurationSeconds;
     }
 
     public static Builder builder() {
@@ -57,11 +69,33 @@ public final class RateLimits {
         return maxConcurrentDispatches;
     }
 
+    /**
+     * Lowest rate a {@code Pushq-Rate-Factor} response header can lower the
+     * queue to, per second. In responses it is always set (derived from
+     * {@link #getMinDispatchesPerHour()} in hourly mode).
+     */
+    public Double getMinDispatchesPerSecond() {
+        return minDispatchesPerSecond;
+    }
+
+    /** Lowest rate a {@code Pushq-Rate-Factor} response header can lower the queue to; set only in hourly mode. */
+    public Integer getMinDispatchesPerHour() {
+        return minDispatchesPerHour;
+    }
+
+    /** How long a rate override set by a {@code Pushq-Rate-Factor} response header lasts. */
+    public Double getOverrideDurationSeconds() {
+        return overrideDurationSeconds;
+    }
+
     public static final class Builder {
         private Double maxDispatchesPerSecond;
         private Integer maxDispatchesPerHour;
         private Integer maxBurstSize;
         private Integer maxConcurrentDispatches;
+        private Double minDispatchesPerSecond;
+        private Integer minDispatchesPerHour;
+        private Double overrideDurationSeconds;
 
         private Builder() {
         }
@@ -90,6 +124,35 @@ public final class RateLimits {
 
         public Builder maxConcurrentDispatches(int maxConcurrentDispatches) {
             this.maxConcurrentDispatches = maxConcurrentDispatches;
+            return this;
+        }
+
+        /**
+         * Floor a {@code Pushq-Rate-Factor} response header can lower a
+         * per-second queue to (default one per hour, 1/3600). Not allowed with
+         * {@link #maxDispatchesPerHour(int)}; use {@link #minDispatchesPerHour(int)}.
+         */
+        public Builder minDispatchesPerSecond(double minDispatchesPerSecond) {
+            this.minDispatchesPerSecond = minDispatchesPerSecond;
+            return this;
+        }
+
+        /**
+         * Floor a {@code Pushq-Rate-Factor} response header can lower an hourly
+         * queue to (default 1). Only with {@link #maxDispatchesPerHour(int)}.
+         */
+        public Builder minDispatchesPerHour(int minDispatchesPerHour) {
+            this.minDispatchesPerHour = minDispatchesPerHour;
+            return this;
+        }
+
+        /**
+         * How long a rate override set by a {@code Pushq-Rate-Factor} response
+         * header lasts; each new factor restarts it. Default 21600 (6 hours),
+         * up to 2592000 (30 days).
+         */
+        public Builder overrideDurationSeconds(double overrideDurationSeconds) {
+            this.overrideDurationSeconds = overrideDurationSeconds;
             return this;
         }
 

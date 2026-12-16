@@ -97,6 +97,56 @@ for (BatchResult r : results) {
 }
 ```
 
+### Rate-limited downstream APIs
+
+When the API you call answers `429`/`503` with `Retry-After`, the queue stops
+new deliveries for a while (a cooldown) and retries the same task when it
+ends. Let long cooldowns through and keep them from using up attempts:
+
+```java
+client.upsertQueue("instagram-replies", QueueConfig.builder()
+    .rateLimits(RateLimits.builder()
+        .maxDispatchesPerHour(500)
+        .minDispatchesPerHour(50)
+        .build())
+    .retry(RetryConfig.builder()
+        .maxCooldownSeconds(3600)
+        .retryAfterCountsAsAttempt(false)
+        .build())
+    .target(Target.builder().baseUrl("https://api.example.com").build())
+    .build());
+
+// Slow a queue down for 6 hours, then go back to its base rate...
+client.patchQueue("instagram-replies", QueuePatch.builder()
+    .rateLimitOverride(RateLimitOverride.builder()
+        .maxDispatchesPerHour(250)
+        .expiresInSeconds(21600)
+        .build())
+    .build());
+// ...or clear the override now (sent as null; a patch without it changes nothing).
+client.patchQueue("instagram-replies", QueuePatch.builder().clearRateLimitOverride().build());
+
+Queue q = client.getQueue("instagram-replies");
+System.out.println(q.getCooldownUntil() + " " + q.getEffectiveRateLimits().getMaxDispatchesPerHour());
+client.resumeQueue("instagram-replies"); // also ends a cooldown early
+```
+
+Your handler can also halve the rate itself by adding `Pushq-Rate-Factor: 0.5`
+to its 429/503 response.
+
+### Expiring tasks
+
+A task that hasn't started a delivery by its expiry is never delivered: it
+goes to the dead-letter queue (reason `expired`) or ends in state `expired`.
+
+```java
+client.createTask("instagram-replies", TaskCreate.builder()
+    .path("/reply")
+    .jsonBody(Map.of("comment_id", "c1"))
+    .expireAfterSeconds(7 * 86400)   // or .expiresAt(Instant); batch items take the same options
+    .build());
+```
+
 ### Verify a webhook signature
 
 Deliveries from queues with a `signing_secret` carry the

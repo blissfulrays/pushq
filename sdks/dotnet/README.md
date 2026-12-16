@@ -70,6 +70,50 @@ await pushq.UpsertQueueAsync("user/instagram", new QueueConfig { Target = new Ta
 var inFolder = await pushq.ListQueuesAsync(new ListQueuesOptions { NamePrefix = "user/" });
 ```
 
+### Rate-limited downstream APIs
+
+When the API you call answers `429`/`503` with `Retry-After`, the queue stops
+new deliveries for a while (a cooldown) and retries the same task when it
+ends. Let long cooldowns through and keep them from using up attempts:
+
+```csharp
+await pushq.UpsertQueueAsync("instagram/1784/private_replies", new QueueConfig
+{
+    RateLimits = new RateLimits { MaxDispatchesPerHour = 500, MinDispatchesPerHour = 50 },
+    Retry = new RetryConfig { MaxCooldownSeconds = 3600, RetryAfterCountsAsAttempt = false },
+    Target = new Target { BaseUrl = "https://api.example.com" },
+});
+
+// Slow a queue down for 6 hours, then go back to its base rate…
+await pushq.PatchQueueAsync("instagram/1784/private_replies", new QueuePatch
+{
+    RateLimitOverride = new RateLimitOverride { MaxDispatchesPerHour = 250, ExpiresInSeconds = 21600 },
+});
+// …or clear the override now (leaving RateLimitOverride null changes nothing).
+await pushq.PatchQueueAsync("instagram/1784/private_replies", new QueuePatch { ClearRateLimitOverride = true });
+
+Queue q = await pushq.GetQueueAsync("instagram/1784/private_replies");
+Console.WriteLine($"{q.CooldownUntil} {q.EffectiveRateLimits?.MaxDispatchesPerHour}");
+await pushq.ResumeQueueAsync("instagram/1784/private_replies"); // also ends a cooldown early
+```
+
+Your handler can also halve the rate itself by adding `Pushq-Rate-Factor: 0.5`
+to its 429/503 response.
+
+### Expiring tasks
+
+A task that hasn't started a delivery by its expiry is never delivered: it
+goes to the dead-letter queue (reason `expired`) or ends in state
+`TaskState.Expired`.
+
+```csharp
+await pushq.CreateTaskAsync("instagram/1784/private_replies", new TaskCreate
+{
+    Path = "/reply", JsonBody = new { comment_id = "c1" },
+    ExpireAfter = TimeSpan.FromDays(7),            // or ExpiresAt = DateTimeOffset; batch items take the same
+});
+```
+
 ### More operations
 
 ```csharp

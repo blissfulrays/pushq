@@ -69,7 +69,10 @@ export class Pushq {
     return queueFromWire(await this.request("GET", `/v1/queues/${enc(name)}`));
   }
 
-  /** Update only the provided fields (can set state, including "disabled"). */
+  /**
+   * Update only the provided fields (can set state, including "disabled").
+   * `rateLimitOverride` sets a temporary rate; `null` clears it, omitted leaves it.
+   */
   async patchQueue(name: string, patch: QueuePatch): Promise<Queue> {
     return queueFromWire(await this.request("PATCH", `/v1/queues/${enc(name)}`, queueConfigToWire(patch)));
   }

@@ -223,6 +223,202 @@ public class ClientTests
     }
 
     [Fact]
+    public async Task PatchRateLimitOverrideSetClearAndUnset()
+    {
+        var (c, rec) = Client();
+        rec.Response = QueueJson;
+        await c.PatchQueueAsync("ig/1/dm", new QueuePatch
+        {
+            RateLimitOverride = new RateLimitOverride { MaxDispatchesPerHour = 250, ExpiresInSeconds = 21600 },
+        });
+        await c.PatchQueueAsync("ig/1/dm", new QueuePatch
+        {
+            RateLimitOverride = new RateLimitOverride
+            {
+                MaxDispatchesPerSecond = 2.5, MaxBurstSize = 3, Source = "api", // Source is never sent
+                ExpiresAt = new DateTimeOffset(2026, 12, 17, 11, 0, 0, TimeSpan.FromHours(2)),
+            },
+        });
+        await c.PatchQueueAsync("ig/1/dm", new QueuePatch { ClearRateLimitOverride = true });
+        await c.PatchQueueAsync("ig/1/dm", new QueuePatch { RateLimits = new RateLimits { MaxDispatchesPerHour = 800 } });
+        await c.PatchQueueAsync("ig/1/dm", new QueuePatch { State = QueueState.Running });
+
+        Assert.All(rec.Requests, r => Assert.Equal("PATCH", r.Method));
+        Assert.Equal(@"{""rate_limit_override"":{""max_dispatches_per_hour"":250,""expires_in_seconds"":21600}}", rec.Requests[0].Body);
+        Assert.Equal(@"{""rate_limit_override"":{""max_dispatches_per_second"":2.5,""max_burst_size"":3,""expires_at"":""2026-12-17T09:00:00.0000000Z""}}", rec.Requests[1].Body);
+        // Clearing must send an explicit null; leaving it unset must omit the key.
+        Assert.Equal(@"{""rate_limit_override"":null}", rec.Requests[2].Body);
+        Assert.Equal(@"{""rate_limits"":{""max_dispatches_per_hour"":800}}", rec.Requests[3].Body);
+        Assert.Equal(@"{""state"":""running""}", rec.Requests[4].Body);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => c.PatchQueueAsync("ig/1/dm", new QueuePatch
+        {
+            RateLimitOverride = new RateLimitOverride { MaxDispatchesPerHour = 1, ExpiresInSeconds = 60 },
+            ClearRateLimitOverride = true,
+        }));
+        Assert.Equal(5, rec.Requests.Count);
+    }
+
+    [Fact]
+    public async Task RetryAfterAndRateFactorSettingsAreSentIncludingFalse()
+    {
+        var (c, rec) = Client();
+        rec.Response = QueueJson;
+        await c.UpsertQueueAsync("q", new QueueConfig { Retry = new RetryConfig { RetryAfterCountsAsAttempt = false } });
+        Assert.Equal(@"{""retry"":{""retry_after_counts_as_attempt"":false}}", rec.Requests[0].Body);
+
+        await c.UpsertQueueAsync("q", new QueueConfig
+        {
+            RateLimits = new RateLimits { MaxDispatchesPerHour = 500, MinDispatchesPerHour = 50, OverrideDurationSeconds = 21600 },
+            Retry = new RetryConfig { MaxCooldownSeconds = 3600, RetryAfterCountsAsAttempt = false, MaxRetryAfterRetries = 100 },
+        });
+        using (var doc = JsonDocument.Parse(rec.Requests[1].Body!))
+        {
+            var rl = doc.RootElement.GetProperty("rate_limits");
+            Assert.Equal(500, rl.GetProperty("max_dispatches_per_hour").GetInt32());
+            Assert.Equal(50, rl.GetProperty("min_dispatches_per_hour").GetInt32());
+            Assert.Equal(21600, rl.GetProperty("override_duration_seconds").GetDouble());
+            Assert.False(rl.TryGetProperty("min_dispatches_per_second", out _));
+            var retry = doc.RootElement.GetProperty("retry");
+            Assert.Equal(3600, retry.GetProperty("max_cooldown_seconds").GetDouble());
+            Assert.Equal(JsonValueKind.False, retry.GetProperty("retry_after_counts_as_attempt").ValueKind);
+            Assert.Equal(100, retry.GetProperty("max_retry_after_retries").GetInt32());
+            Assert.False(retry.TryGetProperty("max_attempts", out _));
+        }
+
+        rec.Status = HttpStatusCode.Created;
+        rec.Response = TaskJson;
+        await c.CreateTaskAsync("q", new TaskCreate
+        {
+            Path = "/p", CreateQueue = new QueueConfig { RateLimits = new RateLimits { MinDispatchesPerSecond = 0.5 } },
+        });
+        Assert.Equal(@"{""path"":""/p"",""create_queue"":{""rate_limits"":{""min_dispatches_per_second"":0.5}}}", rec.Requests[2].Body);
+    }
+
+    [Fact]
+    public async Task CreateTaskAndBatchSendExpiry()
+    {
+        var (c, rec) = Client();
+        rec.Status = HttpStatusCode.Created;
+        rec.Response = TaskJson;
+        await c.CreateTaskAsync("q", new TaskCreate { Path = "/p", ExpiresAt = new DateTimeOffset(2026, 12, 17, 9, 0, 0, TimeSpan.Zero) });
+        await c.CreateTaskAsync("q", new TaskCreate { Path = "/p", ExpireAfter = TimeSpan.FromHours(1) });
+        await c.CreateTaskAsync("q", new TaskCreate { Path = "/p" });
+        Assert.Equal(@"{""path"":""/p"",""expires_at"":""2026-12-17T09:00:00.0000000Z""}", rec.Requests[0].Body);
+        Assert.Equal(@"{""path"":""/p"",""expire_after_seconds"":3600}", rec.Requests[1].Body);
+        Assert.Equal(@"{""path"":""/p""}", rec.Requests[2].Body);
+
+        rec.Status = HttpStatusCode.OK;
+        rec.Response = @"{""results"":[]}";
+        await c.CreateTasksAsync("q", new[]
+        {
+            new TaskCreate { Path = "/a", ExpireAfter = TimeSpan.FromSeconds(60) },
+            new TaskCreate { Path = "/b", ExpiresAt = new DateTimeOffset(2026, 12, 17, 0, 0, 0, TimeSpan.Zero) },
+            new TaskCreate { Path = "/c" },
+        });
+        Assert.Equal(@"{""tasks"":[{""path"":""/a"",""expire_after_seconds"":60},{""path"":""/b"",""expires_at"":""2026-12-17T00:00:00.0000000Z""},{""path"":""/c""}]}", rec.Requests[3].Body);
+
+        var both = new TaskCreate { Path = "/p", ExpiresAt = DateTimeOffset.UtcNow.AddHours(1), ExpireAfter = TimeSpan.FromHours(1) };
+        await Assert.ThrowsAsync<ArgumentException>(() => c.CreateTaskAsync("q", both));
+        await Assert.ThrowsAsync<ArgumentException>(() => c.CreateTasksAsync("q", new[] { both }));
+        Assert.Equal(4, rec.Requests.Count);
+    }
+
+    private const string ThrottledQueueJson = @"{""name"":""ig/1/dm"",""state"":""running"",
+        ""rate_limits"":{""max_dispatches_per_second"":0.125,""max_dispatches_per_hour"":450,""max_burst_size"":1,""max_concurrent_dispatches"":1,
+            ""min_dispatches_per_second"":0.0125,""min_dispatches_per_hour"":45,""override_duration_seconds"":21600},
+        ""retry"":{""max_attempts"":5,""max_retry_duration_seconds"":0,""min_backoff_seconds"":0.1,""max_backoff_seconds"":3600,""max_doublings"":16,
+            ""max_cooldown_seconds"":3600,""retry_after_counts_as_attempt"":false,""max_retry_after_retries"":100},
+        ""target"":{""has_signing_secret"":false},
+        ""created_at"":""2026-01-02T03:04:05Z"",""updated_at"":""2026-01-02T03:04:06Z"",
+        ""rate_limit_override"":{""max_dispatches_per_second"":0.0625,""max_dispatches_per_hour"":225,""max_burst_size"":1,
+            ""expires_at"":""2026-12-16T18:00:00Z"",""source"":""response""},
+        ""effective_rate_limits"":{""max_dispatches_per_second"":0.0625,""max_dispatches_per_hour"":225,""max_burst_size"":1,""max_concurrent_dispatches"":1},
+        ""cooldown_until"":""2026-12-16T12:30:00Z"",
+        ""last_cooldown"":{""status"":429,""task_id"":""dm-1"",""started_at"":""2026-12-16T12:00:00Z"",""until"":""2026-12-16T12:30:00Z""}}";
+
+    [Fact]
+    public async Task QueueParsesOverrideCooldownAndNewSettings()
+    {
+        var (c, rec) = Client();
+        rec.Response = ThrottledQueueJson;
+        var q = await c.GetQueueAsync("ig/1/dm");
+
+        Assert.Equal(45, q.RateLimits.MinDispatchesPerHour);
+        Assert.Equal(0.0125, q.RateLimits.MinDispatchesPerSecond);
+        Assert.Equal(21600, q.RateLimits.OverrideDurationSeconds);
+        Assert.Equal(3600, q.Retry.MaxCooldownSeconds);
+        Assert.False(q.Retry.RetryAfterCountsAsAttempt);
+        Assert.Equal(100, q.Retry.MaxRetryAfterRetries);
+
+        var o = q.RateLimitOverride;
+        Assert.NotNull(o);
+        Assert.Equal(0.0625, o!.MaxDispatchesPerSecond);
+        Assert.Equal(225, o.MaxDispatchesPerHour);
+        Assert.Equal(1, o.MaxBurstSize);
+        Assert.Equal(new DateTimeOffset(2026, 12, 16, 18, 0, 0, TimeSpan.Zero), o.ExpiresAt);
+        Assert.Equal("response", o.Source);
+        Assert.Null(o.ExpiresInSeconds);
+
+        Assert.NotNull(q.EffectiveRateLimits);
+        Assert.Equal(225, q.EffectiveRateLimits!.MaxDispatchesPerHour);
+        Assert.Equal(1, q.EffectiveRateLimits.MaxConcurrentDispatches);
+        Assert.Equal(new DateTimeOffset(2026, 12, 16, 12, 30, 0, TimeSpan.Zero), q.CooldownUntil);
+
+        var cd = q.LastCooldown;
+        Assert.NotNull(cd);
+        Assert.Equal(429, cd!.Status);
+        Assert.Equal("dm-1", cd.TaskId);
+        Assert.Equal(new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero), cd.StartedAt);
+        Assert.Equal(new DateTimeOffset(2026, 12, 16, 12, 30, 0, TimeSpan.Zero), cd.Until);
+
+        // Older responses (and explicit nulls) leave the new fields null.
+        rec.Response = QueueJson;
+        var old = await c.GetQueueAsync("q");
+        Assert.Null(old.RateLimitOverride);
+        Assert.Null(old.EffectiveRateLimits);
+        Assert.Null(old.CooldownUntil);
+        Assert.Null(old.LastCooldown);
+        Assert.Null(old.Retry.RetryAfterCountsAsAttempt);
+
+        rec.Response = @"{""name"":""q"",""state"":""running"",""rate_limits"":{},""retry"":{},""target"":{},
+            ""created_at"":""2026-01-02T03:04:05Z"",""updated_at"":""2026-01-02T03:04:06Z"",
+            ""rate_limit_override"":null,""cooldown_until"":null}";
+        var cleared = await c.GetQueueAsync("q");
+        Assert.Null(cleared.RateLimitOverride);
+        Assert.Null(cleared.CooldownUntil);
+    }
+
+    [Fact]
+    public async Task ExpiredTasksAndStatsParse()
+    {
+        var (c, rec) = Client();
+        rec.Response = @"{""id"":""t1"",""queue"":""q"",""state"":""expired"",""url"":""/x"",""method"":""POST"",
+            ""schedule_time"":""2026-01-02T03:04:05Z"",""created_at"":""2026-01-02T03:04:05Z"",
+            ""dispatch_deadline_seconds"":600,""dispatch_count"":0,""response_count"":0,
+            ""expires_at"":""2026-12-16T12:00:00Z"",""retry_after_retries"":4}";
+        var t = await c.GetTaskAsync("q", "t1");
+        Assert.Equal(TaskState.Expired, t.State);
+        Assert.Equal(new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero), t.ExpiresAt);
+        Assert.Equal(4, t.RetryAfterRetries);
+
+        rec.Response = TaskJson;
+        var plain = await c.GetTaskAsync("q", "t1");
+        Assert.Null(plain.ExpiresAt);
+        Assert.Equal(0, plain.RetryAfterRetries);
+
+        rec.Response = @"{""state"":""running"",""expired"":3,""expired_last_1m"":1,""expired_last_1h"":2}";
+        var st = await c.GetQueueStatsAsync("q");
+        Assert.Equal(3, st.Expired);
+        Assert.Equal(1, st.ExpiredLast1m);
+        Assert.Equal(2, st.ExpiredLast1h);
+
+        rec.Response = @"{""tasks"":[],""next_page_token"":""""}";
+        await c.ListTasksAsync("q", new ListTasksOptions { State = TaskState.Expired });
+        Assert.Equal("http://pushq.test/v1/queues/q/tasks?state=expired", rec.Requests[3].Url);
+    }
+
+    [Fact]
     public async Task ListTasksBuildsQueryAndPages()
     {
         var (c, rec) = Client();

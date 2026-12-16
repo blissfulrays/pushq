@@ -27,6 +27,8 @@ namespace Pushq
         Succeeded,
         /// <summary>Retries exhausted.</summary>
         Failed,
+        /// <summary>Reached its expiry (<see cref="TaskCreate.ExpiresAt"/>) before a delivery started; never delivered.</summary>
+        Expired,
     }
 
     /// <summary>How much of a task to return.</summary>
@@ -55,6 +57,60 @@ namespace Pushq
         [JsonPropertyName("max_burst_size")] public int? MaxBurstSize { get; set; }
         /// <summary>Max concurrent in-flight dispatches. Default 1000.</summary>
         [JsonPropertyName("max_concurrent_dispatches")] public int? MaxConcurrentDispatches { get; set; }
+        /// <summary>
+        /// Floor, in dispatches per second, that a <c>Pushq-Rate-Factor</c> response header can
+        /// lower a per-second queue's rate to. On a returned queue it is always set (derived
+        /// from <see cref="MinDispatchesPerHour"/> in hourly mode).
+        /// </summary>
+        [JsonPropertyName("min_dispatches_per_second")] public double? MinDispatchesPerSecond { get; set; }
+        /// <summary>
+        /// Floor, in dispatches per hour, that a <c>Pushq-Rate-Factor</c> response header can
+        /// lower an hourly queue's rate to (default 1). Use the one matching the queue's mode.
+        /// </summary>
+        [JsonPropertyName("min_dispatches_per_hour")] public int? MinDispatchesPerHour { get; set; }
+        /// <summary>How long a rate factor's override lasts, in seconds. Default 21600 (6 hours).</summary>
+        [JsonPropertyName("override_duration_seconds")] public double? OverrideDurationSeconds { get; set; }
+    }
+
+    /// <summary>
+    /// A temporary rate that replaces the queue's base rate until it expires. Set it with
+    /// <see cref="QueuePatch.RateLimitOverride"/>; clear it with
+    /// <see cref="QueuePatch.ClearRateLimitOverride"/>. Give the rate in the queue's own unit
+    /// (<see cref="MaxDispatchesPerHour"/> on an hourly queue, <see cref="MaxDispatchesPerSecond"/>
+    /// and optionally <see cref="MaxBurstSize"/> otherwise) and either
+    /// <see cref="ExpiresInSeconds"/> or <see cref="ExpiresAt"/> (at most 30 days ahead).
+    /// On a returned queue, <see cref="ExpiresAt"/> and <see cref="Source"/> are set.
+    /// </summary>
+    public sealed class RateLimitOverride
+    {
+        /// <summary>Tokens per second (per-second queues).</summary>
+        [JsonPropertyName("max_dispatches_per_second")] public double? MaxDispatchesPerSecond { get; set; }
+        /// <summary>Dispatches per hour (hourly queues). On a returned override, set only in hourly mode.</summary>
+        [JsonPropertyName("max_dispatches_per_hour")] public int? MaxDispatchesPerHour { get; set; }
+        /// <summary>Token bucket burst (per-second queues only); unset = auto.</summary>
+        [JsonPropertyName("max_burst_size")] public int? MaxBurstSize { get; set; }
+        /// <summary>Expire this many seconds from now. Exclusive with <see cref="ExpiresAt"/>. Request only.</summary>
+        [JsonPropertyName("expires_in_seconds")] public double? ExpiresInSeconds { get; set; }
+        /// <summary>When the override ends. Exclusive with <see cref="ExpiresInSeconds"/>.</summary>
+        [JsonPropertyName("expires_at")] public DateTimeOffset? ExpiresAt { get; set; }
+        /// <summary>
+        /// Returned only: who set it, "api" (a queue patch) or "response" (a
+        /// <c>Pushq-Rate-Factor</c> response header). Never sent.
+        /// </summary>
+        [JsonPropertyName("source")] public string? Source { get; set; }
+    }
+
+    /// <summary>The 429/503 response with Retry-After that set a queue's cooldown.</summary>
+    public sealed class Cooldown
+    {
+        /// <summary>The response status (429 or 503).</summary>
+        [JsonPropertyName("status")] public int Status { get; set; }
+        /// <summary>The task whose response set it.</summary>
+        [JsonPropertyName("task_id")] public string TaskId { get; set; } = "";
+        /// <summary>When it started.</summary>
+        [JsonPropertyName("started_at")] public DateTimeOffset StartedAt { get; set; }
+        /// <summary>When it ends or ended (the time of the resume that ended it early).</summary>
+        [JsonPropertyName("until")] public DateTimeOffset Until { get; set; }
     }
 
     /// <summary>Retry configuration (Cloud Tasks semantics). Unset fields keep server defaults.</summary>
@@ -70,6 +126,23 @@ namespace Pushq
         [JsonPropertyName("max_backoff_seconds")] public double? MaxBackoffSeconds { get; set; }
         /// <summary>The interval doubles this many times, then grows linearly, capped at the max backoff.</summary>
         [JsonPropertyName("max_doublings")] public int? MaxDoublings { get; set; }
+        /// <summary>
+        /// Queue only (ignored on a task's retry override): longest time, in seconds, a 429/503
+        /// with Retry-After stops the queue (0–86400, default 30).
+        /// </summary>
+        [JsonPropertyName("max_cooldown_seconds")] public double? MaxCooldownSeconds { get; set; }
+        /// <summary>
+        /// Queue only (ignored on a task's retry override): false stops retries after a 429/503
+        /// with Retry-After from using up <see cref="MaxAttempts"/>; <see cref="MaxRetryAfterRetries"/>
+        /// then caps them. False is sent; null keeps the server default.
+        /// </summary>
+        [JsonPropertyName("retry_after_counts_as_attempt")] public bool? RetryAfterCountsAsAttempt { get; set; }
+        /// <summary>
+        /// Queue only (ignored on a task's retry override): when <see cref="RetryAfterCountsAsAttempt"/>
+        /// is false, how many uncounted Retry-After retries a task may have before it fails
+        /// (1–10000, default 100).
+        /// </summary>
+        [JsonPropertyName("max_retry_after_retries")] public int? MaxRetryAfterRetries { get; set; }
     }
 
     /// <summary>Where and how a queue's tasks are delivered.</summary>
@@ -106,6 +179,18 @@ namespace Pushq
     {
         /// <summary>New run state (including <see cref="QueueState.Disabled"/>).</summary>
         public QueueState? State { get; set; }
+        /// <summary>
+        /// Sets a temporary rate that replaces the queue's base rate until it expires.
+        /// Null leaves the current override unchanged; to remove it, set
+        /// <see cref="ClearRateLimitOverride"/> instead. Changing <see cref="QueueConfig.RateLimits"/>
+        /// does not touch an active override.
+        /// </summary>
+        public RateLimitOverride? RateLimitOverride { get; set; }
+        /// <summary>
+        /// True removes the current override now (sent as <c>"rate_limit_override": null</c>).
+        /// Exclusive with <see cref="RateLimitOverride"/>.
+        /// </summary>
+        public bool ClearRateLimitOverride { get; set; }
     }
 
     /// <summary>A queue's delivery target as returned by the server (the secret itself is never returned).</summary>
@@ -142,6 +227,20 @@ namespace Pushq
         [JsonPropertyName("created_at")] public DateTimeOffset CreatedAt { get; set; }
         /// <summary>Last configuration change.</summary>
         [JsonPropertyName("updated_at")] public DateTimeOffset UpdatedAt { get; set; }
+        /// <summary>The temporary rate in force, or null.</summary>
+        [JsonPropertyName("rate_limit_override")] public RateLimitOverride? RateLimitOverride { get; set; }
+        /// <summary>
+        /// The rate limits dispatching uses now: <see cref="RateLimitOverride"/> while it is
+        /// active, otherwise <see cref="RateLimits"/>. Null from servers that predate it.
+        /// </summary>
+        [JsonPropertyName("effective_rate_limits")] public RateLimits? EffectiveRateLimits { get; set; }
+        /// <summary>
+        /// While a 429/503 Retry-After cooldown runs, no new deliveries start before this time;
+        /// null when there is none. Resuming the queue ends it early.
+        /// </summary>
+        [JsonPropertyName("cooldown_until")] public DateTimeOffset? CooldownUntil { get; set; }
+        /// <summary>The response that set the current or most recent cooldown; null if there never was one.</summary>
+        [JsonPropertyName("last_cooldown")] public Cooldown? LastCooldown { get; set; }
     }
 
     /// <summary>Live queue statistics.</summary>
@@ -173,6 +272,12 @@ namespace Pushq
         [JsonPropertyName("errors_last_1h")] public long ErrorsLast1h { get; set; }
         /// <summary>Time of the last purge.</summary>
         [JsonPropertyName("last_purge")] public DateTimeOffset? LastPurge { get; set; }
+        /// <summary>Tasks that expired before delivery (within retention).</summary>
+        [JsonPropertyName("expired")] public long Expired { get; set; }
+        /// <summary>Tasks that expired in the last minute.</summary>
+        [JsonPropertyName("expired_last_1m")] public long ExpiredLast1m { get; set; }
+        /// <summary>Tasks that expired in the last hour.</summary>
+        [JsonPropertyName("expired_last_1h")] public long ExpiredLast1h { get; set; }
     }
 
     /// <summary>A task to enqueue.</summary>
@@ -206,6 +311,14 @@ namespace Pushq
         public TimeSpan? Delay { get; set; }
         /// <summary>How long one attempt may take (15s–30m; default 10m).</summary>
         public TimeSpan? DispatchDeadline { get; set; }
+        /// <summary>
+        /// If no delivery has started by this time, the task is never delivered: it ends in
+        /// state <see cref="TaskState.Expired"/> (and goes to the dead-letter queue, if any).
+        /// Must be in the future and after the schedule time. Exclusive with <see cref="ExpireAfter"/>.
+        /// </summary>
+        public DateTimeOffset? ExpiresAt { get; set; }
+        /// <summary><see cref="ExpiresAt"/> as a time from now (task creation). Exclusive with <see cref="ExpiresAt"/>.</summary>
+        public TimeSpan? ExpireAfter { get; set; }
         /// <summary>Per-task override of the queue's retry policy (any subset).</summary>
         public RetryConfig? Retry { get; set; }
         /// <summary>
@@ -265,6 +378,10 @@ namespace Pushq
         [JsonPropertyName("finished_at")] public DateTimeOffset? FinishedAt { get; set; }
         /// <summary>The most recent attempt.</summary>
         [JsonPropertyName("last_attempt")] public LastAttempt? LastAttempt { get; set; }
+        /// <summary>Never delivered from this time on (state <see cref="TaskState.Expired"/>); null when unset.</summary>
+        [JsonPropertyName("expires_at")] public DateTimeOffset? ExpiresAt { get; set; }
+        /// <summary>Retries after a 429/503 with Retry-After that did not count as attempts.</summary>
+        [JsonPropertyName("retry_after_retries")] public int RetryAfterRetries { get; set; }
     }
 
     /// <summary>One delivery attempt.</summary>

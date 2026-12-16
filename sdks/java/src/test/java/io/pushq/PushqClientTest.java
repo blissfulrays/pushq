@@ -506,6 +506,215 @@ class PushqClientTest {
         assertEquals("DELETE", recorded.method);
     }
 
+    // ------------------------------------------- throttling, cooldowns, expiry
+
+    private static final String THROTTLED_QUEUE_JSON = "{"
+            + "\"name\":\"ig\",\"state\":\"running\","
+            + "\"rate_limits\":{\"max_dispatches_per_second\":0.1388888888888889,\"max_dispatches_per_hour\":500,"
+            + "\"max_burst_size\":1,\"max_concurrent_dispatches\":1000,"
+            + "\"min_dispatches_per_second\":0.013888888888888888,\"min_dispatches_per_hour\":50,"
+            + "\"override_duration_seconds\":21600},"
+            + "\"retry\":{\"max_attempts\":100,\"max_retry_duration_seconds\":0,\"min_backoff_seconds\":0.1,"
+            + "\"max_backoff_seconds\":3600,\"max_doublings\":16,\"max_cooldown_seconds\":3600,"
+            + "\"retry_after_counts_as_attempt\":false,\"max_retry_after_retries\":100},"
+            + "\"target\":{\"has_signing_secret\":false},"
+            + "\"rate_limit_override\":{\"max_dispatches_per_second\":0.06944444444444445,"
+            + "\"max_dispatches_per_hour\":250,\"max_burst_size\":1,"
+            + "\"expires_at\":\"2026-08-02T18:00:00Z\",\"source\":\"api\"},"
+            + "\"effective_rate_limits\":{\"max_dispatches_per_second\":0.06944444444444445,"
+            + "\"max_dispatches_per_hour\":250,\"max_burst_size\":1,\"max_concurrent_dispatches\":1000},"
+            + "\"cooldown_until\":\"2026-08-02T12:05:00Z\","
+            + "\"last_cooldown\":{\"status\":429,\"task_id\":\"t-9\","
+            + "\"started_at\":\"2026-08-02T12:00:00Z\",\"until\":\"2026-08-02T12:05:00Z\"},"
+            + "\"created_at\":\"2026-08-02T10:00:00Z\",\"updated_at\":\"2026-08-02T11:30:00Z\"}";
+
+    @Test
+    void queueConfigSendsRateFloorsAndRetryAfterSettings() throws IOException {
+        canned = new Canned(201, "application/json", THROTTLED_QUEUE_JSON);
+
+        client.upsertQueue("ig", QueueConfig.builder()
+                .rateLimits(RateLimits.builder()
+                        .maxDispatchesPerHour(500)
+                        .minDispatchesPerHour(50)
+                        .overrideDurationSeconds(3600)
+                        .build())
+                .retry(RetryConfig.builder()
+                        .maxCooldownSeconds(3600)
+                        .retryAfterCountsAsAttempt(false)
+                        .maxRetryAfterRetries(100)
+                        .build())
+                .build());
+
+        JsonNode body = requestJson();
+        assertEquals(mapper.readTree("{\"max_dispatches_per_hour\":500,\"min_dispatches_per_hour\":50,"
+                + "\"override_duration_seconds\":3600.0}"), body.get("rate_limits"));
+        assertEquals(mapper.readTree("{\"max_cooldown_seconds\":3600.0,"
+                + "\"retry_after_counts_as_attempt\":false,\"max_retry_after_retries\":100}"), body.get("retry"));
+        assertTrue(body.at("/retry/retry_after_counts_as_attempt").isBoolean(),
+                "false must be sent, not dropped");
+
+        client.createQueue("ig", QueueConfig.builder()
+                .rateLimits(RateLimits.builder().maxDispatchesPerSecond(5).minDispatchesPerSecond(0.5).build())
+                .build());
+        assertEquals(0.5, requestJson().at("/rate_limits/min_dispatches_per_second").asDouble());
+        assertFalse(requestJson().get("rate_limits").has("min_dispatches_per_hour"));
+    }
+
+    @Test
+    void patchQueueSetsClearsOrLeavesRateLimitOverride() throws IOException {
+        canned = new Canned(200, "application/json", THROTTLED_QUEUE_JSON);
+
+        // Set.
+        client.patchQueue("ig", QueuePatch.builder()
+                .rateLimitOverride(RateLimitOverride.builder()
+                        .maxDispatchesPerHour(250)
+                        .expiresInSeconds(21600)
+                        .build())
+                .build());
+        assertEquals("PATCH", recorded.method);
+        assertEquals(mapper.readTree("{\"rate_limit_override\":"
+                + "{\"max_dispatches_per_hour\":250,\"expires_in_seconds\":21600.0}}"), requestJson());
+
+        client.patchQueue("ig", QueuePatch.builder()
+                .rateLimitOverride(RateLimitOverride.builder()
+                        .maxDispatchesPerSecond(2)
+                        .maxBurstSize(4)
+                        .expiresAt(Instant.parse("2026-08-03T00:00:00Z"))
+                        .build())
+                .build());
+        assertEquals(mapper.readTree("{\"rate_limit_override\":{\"max_dispatches_per_second\":2.0,"
+                + "\"max_burst_size\":4,\"expires_at\":\"2026-08-03T00:00:00Z\"}}"), requestJson());
+
+        // Clear: an explicit JSON null.
+        client.patchQueue("ig", QueuePatch.builder().state("running").clearRateLimitOverride().build());
+        JsonNode cleared = requestJson();
+        assertTrue(cleared.has("rate_limit_override"), "clear must send the key");
+        assertTrue(cleared.get("rate_limit_override").isNull(), "clear must send JSON null");
+        assertEquals("running", cleared.get("state").asText());
+        assertFalse(cleared.has("clearRateLimitOverride"));
+        assertFalse(cleared.has("clear_rate_limit_override"));
+
+        // The later call wins on the builder.
+        client.patchQueue("ig", QueuePatch.builder()
+                .clearRateLimitOverride()
+                .rateLimitOverride(RateLimitOverride.builder().maxDispatchesPerHour(10).expiresInSeconds(60).build())
+                .build());
+        assertEquals(10, requestJson().at("/rate_limit_override/max_dispatches_per_hour").asInt());
+
+        // Unset: omitted, so the server leaves the override unchanged.
+        client.patchQueue("ig", QueuePatch.builder()
+                .rateLimits(RateLimits.builder().maxDispatchesPerHour(600).build())
+                .build());
+        JsonNode unset = requestJson();
+        assertFalse(unset.has("rate_limit_override"), "an unset override must not be sent");
+        assertEquals(mapper.readTree("{\"rate_limits\":{\"max_dispatches_per_hour\":600}}"), unset);
+
+        client.patchQueue("ig", QueuePatch.builder().rateLimitOverride(null).build());
+        assertEquals(mapper.readTree("{}"), requestJson());
+
+        client.patchQueue("ig", null);
+        assertEquals(mapper.readTree("{}"), requestJson());
+    }
+
+    @Test
+    void queueResponseParsesOverrideEffectiveRatesAndCooldown() {
+        canned = new Canned(200, "application/json", THROTTLED_QUEUE_JSON);
+        Queue q = client.getQueue("ig");
+
+        assertEquals(500, q.getRateLimits().getMaxDispatchesPerHour());
+        assertEquals(50, q.getRateLimits().getMinDispatchesPerHour());
+        assertEquals(0.013888888888888888, q.getRateLimits().getMinDispatchesPerSecond());
+        assertEquals(21600.0, q.getRateLimits().getOverrideDurationSeconds());
+
+        assertEquals(3600.0, q.getRetry().getMaxCooldownSeconds());
+        assertEquals(Boolean.FALSE, q.getRetry().getRetryAfterCountsAsAttempt());
+        assertEquals(100, q.getRetry().getMaxRetryAfterRetries());
+
+        RateLimitOverride o = q.getRateLimitOverride();
+        assertEquals(250, o.getMaxDispatchesPerHour());
+        assertEquals(1, o.getMaxBurstSize());
+        assertEquals(Instant.parse("2026-08-02T18:00:00Z"), o.getExpiresAt());
+        assertEquals("api", o.getSource());
+        assertNull(o.getExpiresInSeconds());
+
+        assertEquals(250, q.getEffectiveRateLimits().getMaxDispatchesPerHour());
+        assertEquals(1000, q.getEffectiveRateLimits().getMaxConcurrentDispatches());
+
+        assertEquals(Instant.parse("2026-08-02T12:05:00Z"), q.getCooldownUntil());
+        assertEquals(429, q.getLastCooldown().getStatus());
+        assertEquals("t-9", q.getLastCooldown().getTaskId());
+        assertEquals(Instant.parse("2026-08-02T12:00:00Z"), q.getLastCooldown().getStartedAt());
+        assertEquals(Instant.parse("2026-08-02T12:05:00Z"), q.getLastCooldown().getUntil());
+
+        // A plain queue: no override, no cooldown.
+        canned = new Canned(200, "application/json",
+                QUEUE_JSON.replace("\"dead_letter_queue\"",
+                        "\"rate_limit_override\":null,\"cooldown_until\":null,\"dead_letter_queue\""));
+        Queue plain = client.getQueue("emails");
+        assertNull(plain.getRateLimitOverride());
+        assertNull(plain.getCooldownUntil());
+        assertNull(plain.getLastCooldown());
+    }
+
+    @Test
+    void createTaskSendsExpiryOnSingleAndBatch() throws IOException {
+        canned = new Canned(201, "application/json", TASK_JSON);
+
+        client.createTask("q1", TaskCreate.builder().path("/p").expireAfterSeconds(604800).build());
+        JsonNode body = requestJson();
+        assertEquals(604800.0, body.get("expire_after_seconds").asDouble());
+        assertFalse(body.has("expires_at"));
+
+        client.createTask("q1", TaskCreate.builder()
+                .path("/p").expiresAt(Instant.parse("2030-01-01T00:00:00Z")).build());
+        body = requestJson();
+        assertEquals("2030-01-01T00:00:00Z", body.get("expires_at").asText());
+        assertFalse(body.has("expire_after_seconds"));
+
+        client.createTask("q1", TaskCreate.builder().path("/p").build());
+        assertFalse(requestJson().has("expires_at"));
+        assertFalse(requestJson().has("expire_after_seconds"));
+
+        canned = new Canned(200, "application/json", "{\"results\":[]}");
+        client.createTasks("q1", List.of(
+                TaskCreate.builder().path("/a").expireAfterSeconds(60).build(),
+                TaskCreate.builder().path("/b").expiresAt(Instant.parse("2030-01-01T00:00:00Z")).build()));
+        JsonNode batch = requestJson();
+        assertEquals(60.0, batch.at("/tasks/0/expire_after_seconds").asDouble());
+        assertEquals("2030-01-01T00:00:00Z", batch.at("/tasks/1/expires_at").asText());
+
+        assertThrows(IllegalStateException.class, () -> TaskCreate.builder()
+                .path("/p").expiresAt(Instant.now()).expireAfterSeconds(60).build());
+    }
+
+    @Test
+    void expiredTaskAndStatsParse() {
+        canned = new Canned(200, "application/json", "{"
+                + "\"id\":\"t-2\",\"queue\":\"q1\",\"state\":\"expired\","
+                + "\"url\":\"https://api.example.com/x\",\"method\":\"POST\","
+                + "\"dispatch_deadline_seconds\":600,\"dispatch_count\":0,\"response_count\":0,"
+                + "\"expires_at\":\"2026-08-09T12:00:00Z\",\"retry_after_retries\":3}");
+        Task t = client.getTask("q1", "t-2");
+        assertEquals("expired", t.getState());
+        assertEquals(Instant.parse("2026-08-09T12:00:00Z"), t.getExpiresAt());
+        assertEquals(3, t.getRetryAfterRetries());
+
+        canned = new Canned(200, "application/json", TASK_JSON);
+        Task plain = client.getTask("q1", "t-1");
+        assertNull(plain.getExpiresAt());
+
+        canned = new Canned(200, "application/json", "{\"tasks\":[],\"next_page_token\":\"\"}");
+        client.listTasks("q1", ListTasksParams.builder().state("expired").build());
+        assertEquals("state=expired", recorded.uri.getRawQuery());
+
+        canned = new Canned(200, "application/json",
+                "{\"state\":\"running\",\"pending\":0,\"expired\":4,\"expired_last_1m\":1,\"expired_last_1h\":2}");
+        QueueStats stats = client.queueStats("q1");
+        assertEquals(4L, stats.getExpired());
+        assertEquals(1L, stats.getExpiredLast1m());
+        assertEquals(2L, stats.getExpiredLast1h());
+    }
+
     // ----------------------------------------------------------------- errors
 
     @Test

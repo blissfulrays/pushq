@@ -45,6 +45,15 @@ public final class QueueStats {
     @JsonProperty("last_purge")
     private Instant lastPurge;
 
+    @JsonProperty("expired")
+    private Long expired;
+
+    @JsonProperty("expired_last_1m")
+    private Long expiredLast1m;
+
+    @JsonProperty("expired_last_1h")
+    private Long expiredLast1h;
+
     public QueueStats() {
     }
 
@@ -101,5 +110,18 @@ public final class QueueStats {
 
     public Instant getLastPurge() {
         return lastPurge;
+    }
+
+    /** Expired tasks still kept (removed with failed tasks, per retention). */
+    public Long getExpired() {
+        return expired;
+    }
+
+    public Long getExpiredLast1m() {
+        return expiredLast1m;
+    }
+
+    public Long getExpiredLast1h() {
+        return expiredLast1h;
     }
 }

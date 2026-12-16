@@ -130,11 +130,14 @@ namespace Pushq
         public Task<Queue> GetQueueAsync(string name, CancellationToken ct = default)
             => SendAsync<Queue>(HttpMethod.Get, QueuePath(name), null, ct);
 
-        /// <summary>Updates only the fields that are set (can set the state, including Disabled).</summary>
+        /// <summary>
+        /// Updates only the fields that are set (can set the state, including Disabled, and set or
+        /// clear a temporary <see cref="QueuePatch.RateLimitOverride"/>).
+        /// </summary>
         public Task<Queue> PatchQueueAsync(string name, QueuePatch patch, CancellationToken ct = default)
         {
             if (patch == null) throw new ArgumentNullException(nameof(patch));
-            return SendAsync<Queue>(new HttpMethod("PATCH"), QueuePath(name), Wire.QueueConfig(patch, patch.State), ct);
+            return SendAsync<Queue>(new HttpMethod("PATCH"), QueuePath(name), Wire.QueuePatch(patch), ct);
         }
 
         /// <summary>Lists queues. Needs a key or role allowed to list (admin key, or any dashboard user).</summary>
@@ -315,6 +318,42 @@ namespace Pushq
             return w;
         }
 
+        // A JSON null that survives the WhenWritingNull option: a boxed JsonElement is
+        // never null itself, so "rate_limit_override": null is always written.
+        private static readonly JsonElement JsonNull = ParseNull();
+
+        private static JsonElement ParseNull()
+        {
+            using var doc = JsonDocument.Parse("null");
+            return doc.RootElement.Clone();
+        }
+
+        internal static Dictionary<string, object?> QueuePatch(QueuePatch p)
+        {
+            if (p.ClearRateLimitOverride && p.RateLimitOverride != null)
+                throw new ArgumentException("pushq: set RateLimitOverride or ClearRateLimitOverride, not both");
+            var w = QueueConfig(p, p.State);
+            if (p.ClearRateLimitOverride)
+            {
+                w["rate_limit_override"] = JsonNull;
+            }
+            else if (p.RateLimitOverride != null)
+            {
+                var o = p.RateLimitOverride;
+                var ow = new Dictionary<string, object?>();
+                if (o.MaxDispatchesPerSecond != null) ow["max_dispatches_per_second"] = o.MaxDispatchesPerSecond.Value;
+                if (o.MaxDispatchesPerHour != null) ow["max_dispatches_per_hour"] = o.MaxDispatchesPerHour.Value;
+                if (o.MaxBurstSize != null) ow["max_burst_size"] = o.MaxBurstSize.Value;
+                if (o.ExpiresInSeconds != null) ow["expires_in_seconds"] = o.ExpiresInSeconds.Value;
+                if (o.ExpiresAt != null) ow["expires_at"] = Timestamp(o.ExpiresAt.Value);
+                w["rate_limit_override"] = ow;
+            }
+            return w;
+        }
+
+        internal static string Timestamp(DateTimeOffset t)
+            => t.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+
         internal static readonly JsonSerializerOptions DefaultBodyOptions = new JsonSerializerOptions();
 
         internal static Dictionary<string, object?> TaskCreate(TaskCreate t, JsonSerializerOptions bodyOptions)
@@ -324,6 +363,8 @@ namespace Pushq
                 throw new ArgumentException("pushq: set Body or JsonBody, not both");
             if (t.ScheduleTime != null && t.Delay != null)
                 throw new ArgumentException("pushq: set ScheduleTime or Delay, not both");
+            if (t.ExpiresAt != null && t.ExpireAfter != null)
+                throw new ArgumentException("pushq: set ExpiresAt or ExpireAfter, not both");
 
             var w = new Dictionary<string, object?>();
             if (t.TaskId != null) w["task_id"] = t.TaskId;
@@ -335,10 +376,11 @@ namespace Pushq
             // Serialized on its own, with its runtime type, so the SDK's wire
             // settings (nulls dropped, enum naming) never change the body.
             if (t.JsonBody != null) w["json_body"] = JsonSerializer.SerializeToElement(t.JsonBody, t.JsonBody.GetType(), bodyOptions);
-            if (t.ScheduleTime != null)
-                w["schedule_time"] = t.ScheduleTime.Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+            if (t.ScheduleTime != null) w["schedule_time"] = Timestamp(t.ScheduleTime.Value);
             if (t.Delay != null) w["delay_seconds"] = t.Delay.Value.TotalSeconds;
             if (t.DispatchDeadline != null) w["dispatch_deadline_seconds"] = t.DispatchDeadline.Value.TotalSeconds;
+            if (t.ExpiresAt != null) w["expires_at"] = Timestamp(t.ExpiresAt.Value);
+            if (t.ExpireAfter != null) w["expire_after_seconds"] = t.ExpireAfter.Value.TotalSeconds;
             if (t.Retry != null) w["retry"] = t.Retry;
             if (t.CreateQueue != null) w["create_queue"] = QueueConfig(t.CreateQueue, null);
             return w;

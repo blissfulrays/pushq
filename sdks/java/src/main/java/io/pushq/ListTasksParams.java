@@ -51,7 +51,7 @@ public final class ListTasksParams {
         private Builder() {
         }
 
-        /** Filter by state: {@code pending}, {@code running}, {@code succeeded}, {@code failed}. */
+        /** Filter by state: {@code pending}, {@code running}, {@code succeeded}, {@code failed}, {@code expired}. */
         public Builder state(String state) {
             this.state = state;
             return this;

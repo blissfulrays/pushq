@@ -1,7 +1,7 @@
 // Conversion between the snake_case wire format and the camelCase SDK types.
 import type {
-  Attempt, BatchResult, Queue, QueueConfig, QueuePatch, QueueStats, RetryConfig,
-  Task, TaskCreate,
+  ActiveRateLimitOverride, Attempt, BatchResult, Cooldown, EffectiveRateLimits, Queue,
+  QueueConfig, QueuePatch, QueueStats, RateLimitOverride, RetryConfig, Task, TaskCreate,
 } from "./types.js";
 
 const toB64 = (data: Uint8Array): string => {
@@ -17,7 +17,10 @@ const fromB64 = (s: string): Uint8Array => {
   return out;
 };
 
-const date = (s: string | undefined): Date | undefined => (s ? new Date(s) : undefined);
+const date = (s: string | undefined | null): Date | undefined => (s ? new Date(s) : undefined);
+
+const iso = (d: Date | string | undefined): string | undefined =>
+  d instanceof Date ? d.toISOString() : d;
 
 export function retryToWire(r: RetryConfig | undefined): Record<string, unknown> | undefined {
   if (!r) return undefined;
@@ -27,6 +30,9 @@ export function retryToWire(r: RetryConfig | undefined): Record<string, unknown>
     min_backoff_seconds: r.minBackoffSeconds,
     max_backoff_seconds: r.maxBackoffSeconds,
     max_doublings: r.maxDoublings,
+    max_cooldown_seconds: r.maxCooldownSeconds,
+    retry_after_counts_as_attempt: r.retryAfterCountsAsAttempt,
+    max_retry_after_retries: r.maxRetryAfterRetries,
   });
 }
 
@@ -38,6 +44,52 @@ function retryFromWire(w: any): RetryConfig | undefined {
     minBackoffSeconds: w.min_backoff_seconds,
     maxBackoffSeconds: w.max_backoff_seconds,
     maxDoublings: w.max_doublings,
+    maxCooldownSeconds: w.max_cooldown_seconds,
+    retryAfterCountsAsAttempt: w.retry_after_counts_as_attempt,
+    maxRetryAfterRetries: w.max_retry_after_retries,
+  };
+}
+
+function overrideToWire(o: RateLimitOverride | null | undefined): Record<string, unknown> | null | undefined {
+  if (o === null) return null; // JSON null clears the override
+  if (o === undefined) return undefined; // omitted: leave it unchanged
+  return prune({
+    max_dispatches_per_second: o.maxDispatchesPerSecond,
+    max_dispatches_per_hour: o.maxDispatchesPerHour,
+    max_burst_size: o.maxBurstSize,
+    expires_in_seconds: o.expiresInSeconds,
+    expires_at: iso(o.expiresAt),
+  }) ?? {};
+}
+
+function overrideFromWire(w: any): ActiveRateLimitOverride | undefined {
+  if (!w) return undefined;
+  return {
+    maxDispatchesPerSecond: w.max_dispatches_per_second,
+    maxDispatchesPerHour: w.max_dispatches_per_hour ?? undefined,
+    maxBurstSize: w.max_burst_size,
+    expiresAt: new Date(w.expires_at),
+    source: w.source,
+  };
+}
+
+function effectiveFromWire(w: any): EffectiveRateLimits | undefined {
+  if (!w) return undefined;
+  return {
+    maxDispatchesPerSecond: w.max_dispatches_per_second,
+    maxDispatchesPerHour: w.max_dispatches_per_hour ?? undefined,
+    maxBurstSize: w.max_burst_size,
+    maxConcurrentDispatches: w.max_concurrent_dispatches,
+  };
+}
+
+function cooldownFromWire(w: any): Cooldown | undefined {
+  if (!w) return undefined;
+  return {
+    status: w.status,
+    taskId: w.task_id,
+    startedAt: new Date(w.started_at),
+    until: new Date(w.until),
   };
 }
 
@@ -68,14 +120,19 @@ export function queueConfigToWire(cfg: QueueConfig | QueuePatch): Record<string,
         max_dispatches_per_hour: cfg.rateLimits.maxDispatchesPerHour,
         max_burst_size: cfg.rateLimits.maxBurstSize,
         max_concurrent_dispatches: cfg.rateLimits.maxConcurrentDispatches,
+        min_dispatches_per_second: cfg.rateLimits.minDispatchesPerSecond,
+        min_dispatches_per_hour: cfg.rateLimits.minDispatchesPerHour,
+        override_duration_seconds: cfg.rateLimits.overrideDurationSeconds,
       })
     : undefined;
+  // prune drops only undefined, so rate_limit_override: null (clear) is kept.
   return prune({
     state: (cfg as QueuePatch).state,
     rate_limits: rateLimits,
     retry: retryToWire(cfg.retry),
     target,
     dead_letter_queue: cfg.deadLetterQueue,
+    rate_limit_override: overrideToWire((cfg as QueuePatch).rateLimitOverride),
   }) ?? {};
 }
 
@@ -88,6 +145,9 @@ export function queueFromWire(w: any): Queue {
       maxDispatchesPerHour: w.rate_limits.max_dispatches_per_hour ?? undefined,
       maxBurstSize: w.rate_limits.max_burst_size,
       maxConcurrentDispatches: w.rate_limits.max_concurrent_dispatches,
+      minDispatchesPerSecond: w.rate_limits.min_dispatches_per_second,
+      minDispatchesPerHour: w.rate_limits.min_dispatches_per_hour ?? undefined,
+      overrideDurationSeconds: w.rate_limits.override_duration_seconds,
     },
     retry: retryFromWire(w.retry) as Required<RetryConfig>,
     target: {
@@ -100,6 +160,10 @@ export function queueFromWire(w: any): Queue {
     purgedAt: date(w.purged_at),
     createdAt: new Date(w.created_at),
     updatedAt: new Date(w.updated_at),
+    rateLimitOverride: overrideFromWire(w.rate_limit_override),
+    effectiveRateLimits: effectiveFromWire(w.effective_rate_limits),
+    cooldownUntil: date(w.cooldown_until),
+    lastCooldown: cooldownFromWire(w.last_cooldown),
   };
 }
 
@@ -118,6 +182,9 @@ export function statsFromWire(w: any): QueueStats {
     dispatchedLast1h: w.dispatched_last_1h,
     errorsLast1h: w.errors_last_1h,
     lastPurge: date(w.last_purge),
+    expired: w.expired ?? 0,
+    expiredLast1m: w.expired_last_1m ?? 0,
+    expiredLast1h: w.expired_last_1h ?? 0,
   };
 }
 
@@ -131,8 +198,7 @@ export function taskCreateToWire(t: TaskCreate): Record<string, unknown> {
   } else if (t.body instanceof Uint8Array) {
     bodyBase64 = toB64(t.body);
   }
-  const schedule =
-    t.scheduleTime instanceof Date ? t.scheduleTime.toISOString() : t.scheduleTime;
+  const schedule = iso(t.scheduleTime);
   return prune({
     task_id: t.taskId,
     url: t.url,
@@ -145,6 +211,8 @@ export function taskCreateToWire(t: TaskCreate): Record<string, unknown> {
     delay_seconds: t.delaySeconds,
     dispatch_deadline_seconds: t.dispatchDeadlineSeconds,
     retry: retryToWire(t.retry),
+    expires_at: iso(t.expiresAt),
+    expire_after_seconds: t.expireAfterSeconds,
     create_queue: t.createQueue ? queueConfigToWire(t.createQueue) : undefined,
   }) ?? {};
 }
@@ -169,6 +237,8 @@ export function taskFromWire(w: any): Task {
     lastAttempt: w.last_attempt
       ? { at: new Date(w.last_attempt.at), status: w.last_attempt.status, error: w.last_attempt.error }
       : undefined,
+    expiresAt: date(w.expires_at),
+    retryAfterRetries: w.retry_after_retries ?? 0,
   };
 }
 

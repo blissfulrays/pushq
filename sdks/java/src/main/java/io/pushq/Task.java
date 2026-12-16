@@ -55,6 +55,12 @@ public final class Task {
     @JsonProperty("last_attempt")
     private LastAttempt lastAttempt;
 
+    @JsonProperty("expires_at")
+    private Instant expiresAt;
+
+    @JsonProperty("retry_after_retries")
+    private Integer retryAfterRetries;
+
     public Task() {
     }
 
@@ -66,7 +72,7 @@ public final class Task {
         return queue;
     }
 
-    /** One of {@code pending}, {@code running}, {@code succeeded}, {@code failed}. */
+    /** One of {@code pending}, {@code running}, {@code succeeded}, {@code failed}, {@code expired}. */
     public String getState() {
         return state;
     }
@@ -122,6 +128,16 @@ public final class Task {
 
     public LastAttempt getLastAttempt() {
         return lastAttempt;
+    }
+
+    /** Never delivered from this time on (state {@code expired}); null when unset. */
+    public Instant getExpiresAt() {
+        return expiresAt;
+    }
+
+    /** Retries after 429/503 Retry-After responses that didn't count as attempts. */
+    public Integer getRetryAfterRetries() {
+        return retryAfterRetries;
     }
 
     @Override

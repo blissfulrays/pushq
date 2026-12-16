@@ -25,7 +25,8 @@ import java.util.Map;
  *
  * <p>Only fields you set are serialized. Mutually exclusive pairs
  * ({@code url}/{@code path}, {@code body}/{@code jsonBody},
- * {@code scheduleTime}/{@code delaySeconds}) are validated at
+ * {@code scheduleTime}/{@code delaySeconds},
+ * {@code expiresAt}/{@code expireAfterSeconds}) are validated at
  * {@link Builder#build()}.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -64,6 +65,12 @@ public final class TaskCreate {
     @JsonProperty("dispatch_deadline_seconds")
     private final Double dispatchDeadlineSeconds;
 
+    @JsonProperty("expires_at")
+    private final Instant expiresAt;
+
+    @JsonProperty("expire_after_seconds")
+    private final Double expireAfterSeconds;
+
     @JsonProperty("retry")
     private final RetryConfig retry;
 
@@ -82,6 +89,8 @@ public final class TaskCreate {
         this.scheduleTime = b.scheduleTime;
         this.delaySeconds = b.delaySeconds;
         this.dispatchDeadlineSeconds = b.dispatchDeadlineSeconds;
+        this.expiresAt = b.expiresAt;
+        this.expireAfterSeconds = b.expireAfterSeconds;
         this.retry = b.retry;
         this.createQueue = b.createQueue;
     }
@@ -131,6 +140,14 @@ public final class TaskCreate {
         return dispatchDeadlineSeconds;
     }
 
+    public Instant getExpiresAt() {
+        return expiresAt;
+    }
+
+    public Double getExpireAfterSeconds() {
+        return expireAfterSeconds;
+    }
+
     public RetryConfig getRetry() {
         return retry;
     }
@@ -152,6 +169,8 @@ public final class TaskCreate {
         private Instant scheduleTime;
         private Double delaySeconds;
         private Double dispatchDeadlineSeconds;
+        private Instant expiresAt;
+        private Double expireAfterSeconds;
         private RetryConfig retry;
         private QueueConfig createQueue;
 
@@ -253,6 +272,23 @@ public final class TaskCreate {
             return this;
         }
 
+        /**
+         * If the task hasn't started a delivery by this time it is never
+         * delivered: it ends as {@code expired} (and goes to the dead-letter
+         * queue, if the queue has one). Must be in the future and after the
+         * scheduled time. Exclusive with {@link #expireAfterSeconds}.
+         */
+        public Builder expiresAt(Instant expiresAt) {
+            this.expiresAt = expiresAt;
+            return this;
+        }
+
+        /** Expiry as seconds from task creation. Exclusive with {@link #expiresAt}. */
+        public Builder expireAfterSeconds(double expireAfterSeconds) {
+            this.expireAfterSeconds = expireAfterSeconds;
+            return this;
+        }
+
         /** Per-task retry override (any subset of fields) of the queue's retry config. */
         public Builder retry(RetryConfig retry) {
             this.retry = retry;
@@ -280,6 +316,9 @@ public final class TaskCreate {
             }
             if (scheduleTime != null && delaySeconds != null) {
                 throw new IllegalStateException("TaskCreate: set either scheduleTime or delaySeconds, not both");
+            }
+            if (expiresAt != null && expireAfterSeconds != null) {
+                throw new IllegalStateException("TaskCreate: set either expiresAt or expireAfterSeconds, not both");
             }
             return new TaskCreate(this);
         }
