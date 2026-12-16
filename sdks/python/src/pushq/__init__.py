@@ -20,16 +20,18 @@ Quickstart::
         retry=Retry(max_attempts=3),      # per-task override
     )
 """
-from ._client import DEFAULT_BASE_URL, AsyncPushq, Pushq, PushqError
+from ._client import DEFAULT_BASE_URL, UNSET, AsyncPushq, Pushq, PushqError
 from ._models import (
     Attempt,
     BatchError,
     BatchResult,
+    Cooldown,
     LastAttempt,
     Page,
     Queue,
     QueueConfig,
     QueueStats,
+    RateLimitOverride,
     RateLimits,
     Retry,
     Target,
@@ -45,6 +47,7 @@ __all__ = [
     "AsyncPushq",
     "PushqError",
     "RateLimits",
+    "RateLimitOverride",
     "Retry",
     "Target",
     "Queue",
@@ -55,6 +58,8 @@ __all__ = [
     "BatchResult",
     "BatchError",
     "LastAttempt",
+    "Cooldown",
+    "UNSET",
     "Page",
     "verify_signature",
     "sign",

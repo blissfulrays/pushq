@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math"
 	"time"
 )
 
@@ -22,7 +23,15 @@ const (
 	// TaskDeleted rows are invisible through the API; they persist only as
 	// dedup tombstones until retention cleanup removes them.
 	TaskDeleted TaskState = "deleted"
+	// TaskExpired is a task that was never delivered (or never redelivered)
+	// before its expires_at. The stores keep it as a failed row with
+	// end_reason 'expired' (so retention and the state CHECK constraint need
+	// no change) and report it with this state.
+	TaskExpired TaskState = "expired"
 )
+
+// EndReasonExpired is the tasks.end_reason of an expired task.
+const EndReasonExpired = "expired"
 
 // RateLimits mirrors GCP Cloud Tasks queue rate limits, plus an hourly mode.
 type RateLimits struct {
@@ -36,20 +45,60 @@ type RateLimits struct {
 	MaxDispatchesPerHour    int
 	MaxBurstSize            int // 0 = auto: clamp(ceil(rate), 1, 500)
 	MaxConcurrentDispatches int
+
+	// MinDispatchesPerHour / MinDispatchesPerSecond are the floor a
+	// Pushq-Rate-Factor response header can push the rate down to. Only the
+	// one matching the queue's mode is used; 0 = default (1 per hour).
+	MinDispatchesPerHour   int
+	MinDispatchesPerSecond float64
+	// OverrideDuration is how long a header-triggered rate override lasts;
+	// 0 = default (DefaultOverrideDuration).
+	OverrideDuration time.Duration
 }
 
+// DefaultOverrideDuration is how long a Pushq-Rate-Factor override lasts when
+// rate_limits.override_duration_seconds is not set.
+const DefaultOverrideDuration = 6 * time.Hour
+
+// DefaultFloorPerSecond is the rate floor when none is set: one per hour.
+const DefaultFloorPerSecond = 1.0 / 3600
+
 // SetPerHour switches r to hourly mode: the per-second rate is derived and
-// burst goes back to auto.
+// burst goes back to auto. A per-second floor no longer applies and is dropped.
 func (r *RateLimits) SetPerHour(n int) {
 	r.MaxDispatchesPerHour = n
 	r.MaxDispatchesPerSecond = float64(n) / 3600
 	r.MaxBurstSize = 0
+	r.MinDispatchesPerSecond = 0
 }
 
-// SetPerSecond switches r to per-second mode.
+// SetPerSecond switches r to per-second mode, dropping an hourly floor.
 func (r *RateLimits) SetPerSecond(rate float64) {
 	r.MaxDispatchesPerSecond = rate
 	r.MaxDispatchesPerHour = 0
+	r.MinDispatchesPerHour = 0
+}
+
+// FloorPerSecond is the lowest rate a rate factor may set, per second.
+func (r RateLimits) FloorPerSecond() float64 {
+	if r.MaxDispatchesPerHour > 0 {
+		if r.MinDispatchesPerHour > 0 {
+			return float64(r.MinDispatchesPerHour) / 3600
+		}
+		return DefaultFloorPerSecond
+	}
+	if r.MinDispatchesPerSecond > 0 {
+		return r.MinDispatchesPerSecond
+	}
+	return DefaultFloorPerSecond
+}
+
+// ResolvedOverrideDuration resolves OverrideDuration=0 to the default.
+func (r RateLimits) ResolvedOverrideDuration() time.Duration {
+	if r.OverrideDuration > 0 {
+		return r.OverrideDuration
+	}
+	return DefaultOverrideDuration
 }
 
 // RetryConfig mirrors GCP Cloud Tasks retry semantics.
@@ -59,6 +108,30 @@ type RetryConfig struct {
 	MinBackoff       time.Duration
 	MaxBackoff       time.Duration
 	MaxDoublings     int
+
+	// Retry-After handling (429/503 responses carrying a Retry-After header).
+	// MaxCooldown caps how long such a response stops the queue.
+	MaxCooldown time.Duration
+	// RetryAfterUncounted: such a response does not count as an attempt
+	// (false = it counts, the default).
+	RetryAfterUncounted bool
+	// MaxRetryAfterRetries caps uncounted Retry-After retries per task;
+	// past it the task fails. <= 0 = DefaultMaxRetryAfterRetries.
+	MaxRetryAfterRetries int
+}
+
+// DefaultMaxCooldown is the Retry-After cooldown cap when none is set.
+const DefaultMaxCooldown = 30 * time.Second
+
+// DefaultMaxRetryAfterRetries caps uncounted Retry-After retries per task.
+const DefaultMaxRetryAfterRetries = 100
+
+// ResolvedMaxRetryAfterRetries resolves MaxRetryAfterRetries <= 0 to the default.
+func (rc RetryConfig) ResolvedMaxRetryAfterRetries() int {
+	if rc.MaxRetryAfterRetries > 0 {
+		return rc.MaxRetryAfterRetries
+	}
+	return DefaultMaxRetryAfterRetries
 }
 
 // RetryOverride is a per-task partial override of the queue RetryConfig.
@@ -109,11 +182,13 @@ func DefaultRateLimits() RateLimits {
 
 func DefaultRetryConfig() RetryConfig {
 	return RetryConfig{
-		MaxAttempts:      100,
-		MaxRetryDuration: 0,
-		MinBackoff:       100 * time.Millisecond,
-		MaxBackoff:       time.Hour,
-		MaxDoublings:     16,
+		MaxAttempts:          100,
+		MaxRetryDuration:     0,
+		MinBackoff:           100 * time.Millisecond,
+		MaxBackoff:           time.Hour,
+		MaxDoublings:         16,
+		MaxCooldown:          DefaultMaxCooldown,
+		MaxRetryAfterRetries: DefaultMaxRetryAfterRetries,
 	}
 }
 
@@ -150,6 +225,177 @@ type Queue struct {
 	// TaskCount is the number of unfinished tasks (pending, scheduled or
 	// running), set only by ListQueues with TaskCounts.
 	TaskCount *int64
+	// Throttle is runtime state set by the target's responses (and the rate
+	// override API), not configuration: upserts never change it.
+	Throttle QueueThrottle
+}
+
+// Rate override sources.
+const (
+	OverrideSourceAPI      = "api"
+	OverrideSourceResponse = "response"
+)
+
+// RateOverride temporarily replaces a queue's rate (and burst) until
+// ExpiresAt. Concurrency always comes from the base rate limits.
+type RateOverride struct {
+	// MaxDispatchesPerHour > 0 = hourly mode (per-second rate derived,
+	// burst auto); otherwise MaxDispatchesPerSecond and MaxBurstSize apply.
+	MaxDispatchesPerSecond float64
+	MaxDispatchesPerHour   int
+	MaxBurstSize           int // 0 = auto
+	ExpiresAt              time.Time
+	Source                 string // OverrideSourceAPI | OverrideSourceResponse
+}
+
+// QueueThrottle is a queue's Retry-After cooldown and rate override state.
+type QueueThrottle struct {
+	// CooldownUntil: no new deliveries start before it (nil = never set).
+	// It may lie in the past: a cooldown that ran out, or one :resume ended
+	// (resume sets it to the resume time).
+	CooldownUntil *time.Time
+	// The response that set the current/last cooldown end.
+	CooldownStartedAt *time.Time
+	CooldownStatus    int
+	CooldownTaskID    string
+
+	RateOverride *RateOverride // may have expired; see ActiveOverride
+
+	// FactorAppliedAt / FactorWindowUntil implement "one rate factor per
+	// cooldown": see ApplyThrottle.
+	FactorAppliedAt   *time.Time
+	FactorWindowUntil *time.Time
+}
+
+// CoolingDown reports whether the queue is in a Retry-After cooldown at now.
+func (q Queue) CoolingDown(now time.Time) bool {
+	return q.Throttle.CooldownUntil != nil && q.Throttle.CooldownUntil.After(now)
+}
+
+// ActiveOverride returns the rate override in force at now, or nil.
+func (q Queue) ActiveOverride(now time.Time) *RateOverride {
+	o := q.Throttle.RateOverride
+	if o == nil || !o.ExpiresAt.After(now) {
+		return nil
+	}
+	return o
+}
+
+// EffectiveRateLimits is the rate limits in force at now: the active
+// override's rate and burst over the base config.
+func (q Queue) EffectiveRateLimits(now time.Time) RateLimits {
+	r := q.RateLimits
+	if o := q.ActiveOverride(now); o != nil {
+		r = o.apply(r)
+	}
+	return r
+}
+
+func (o RateOverride) apply(r RateLimits) RateLimits {
+	if o.MaxDispatchesPerHour > 0 {
+		r.MaxDispatchesPerHour = o.MaxDispatchesPerHour
+		r.MaxDispatchesPerSecond = float64(o.MaxDispatchesPerHour) / 3600
+		r.MaxBurstSize = 0
+	} else {
+		r.MaxDispatchesPerHour = 0
+		r.MaxDispatchesPerSecond = o.MaxDispatchesPerSecond
+		r.MaxBurstSize = o.MaxBurstSize
+	}
+	return r
+}
+
+// ScaleRate multiplies the rate in force (eff) by factor (0 < factor < 1),
+// never below base's floor and never above eff itself. A custom burst is
+// scaled too (to at least 1); an auto burst stays auto.
+func ScaleRate(eff, base RateLimits, factor float64) RateOverride {
+	floor := base.FloorPerSecond()
+	if eff.MaxDispatchesPerHour > 0 {
+		floorH := int(math.Ceil(floor*3600 - 1e-9))
+		if floorH < 1 {
+			floorH = 1
+		}
+		n := int(math.Floor(float64(eff.MaxDispatchesPerHour) * factor))
+		if n < floorH {
+			n = floorH
+		}
+		if n > eff.MaxDispatchesPerHour {
+			n = eff.MaxDispatchesPerHour
+		}
+		return RateOverride{MaxDispatchesPerHour: n, MaxDispatchesPerSecond: float64(n) / 3600}
+	}
+	rate := eff.MaxDispatchesPerSecond * factor
+	if rate < floor {
+		rate = floor
+	}
+	if rate > eff.MaxDispatchesPerSecond {
+		rate = eff.MaxDispatchesPerSecond
+	}
+	burst := 0
+	if eff.MaxBurstSize > 0 {
+		burst = int(math.Floor(float64(eff.MaxBurstSize) * factor))
+		if burst < 1 {
+			burst = 1
+		}
+	}
+	return RateOverride{MaxDispatchesPerSecond: rate, MaxBurstSize: burst}
+}
+
+// ThrottleInput is one 429/503 response's effect on its queue.
+type ThrottleInput struct {
+	Now          time.Time
+	DispatchedAt time.Time // when the delivery that got the response started
+	// CooldownUntil is now + min(Retry-After, max_cooldown); zero = no
+	// cooldown (no Retry-After, or a zero cap).
+	CooldownUntil time.Time
+	Status        int
+	TaskID        string
+	Factor        float64 // Pushq-Rate-Factor; 0 = none
+}
+
+// ApplyThrottle merges one response into a queue's throttle state and
+// reports whether anything changed. Both stores run it inside a transaction
+// that holds the queue row.
+//
+//   - A cooldown only ever extends: the later of the current and new end.
+//   - A rate factor multiplies the rate in force (ScaleRate) and sets the
+//     override to expire override_duration from now (never earlier than an
+//     override already running). At most one factor applies per cooldown:
+//     a factor is ignored while the cooldown started by the last applied
+//     factor is still running, and when the delivery that carried it had
+//     already started before the last factor was applied (requests that
+//     were in flight together count once).
+func ApplyThrottle(q Queue, in ThrottleInput) (QueueThrottle, bool) {
+	th := q.Throttle
+	changed := false
+	if !in.CooldownUntil.IsZero() && in.CooldownUntil.After(in.Now) &&
+		(th.CooldownUntil == nil || in.CooldownUntil.After(*th.CooldownUntil)) {
+		until, started := in.CooldownUntil, in.Now
+		th.CooldownUntil, th.CooldownStartedAt = &until, &started
+		th.CooldownStatus, th.CooldownTaskID = in.Status, in.TaskID
+		changed = true
+	}
+	if in.Factor > 0 && in.Factor < 1 {
+		inWindow := th.FactorWindowUntil != nil && th.FactorWindowUntil.After(in.Now)
+		startedBefore := th.FactorAppliedAt != nil && in.DispatchedAt.Before(*th.FactorAppliedAt)
+		if !inWindow && !startedBefore {
+			o := ScaleRate(q.EffectiveRateLimits(in.Now), q.RateLimits, in.Factor)
+			o.Source = OverrideSourceResponse
+			o.ExpiresAt = in.Now.Add(q.RateLimits.ResolvedOverrideDuration())
+			if cur := q.ActiveOverride(in.Now); cur != nil && cur.ExpiresAt.After(o.ExpiresAt) {
+				o.ExpiresAt = cur.ExpiresAt
+			}
+			th.RateOverride = &o
+			applied := in.Now
+			th.FactorAppliedAt = &applied
+			th.FactorWindowUntil = nil
+			if !in.CooldownUntil.IsZero() {
+				w := in.CooldownUntil
+				th.FactorWindowUntil = &w
+			}
+			changed = true
+		}
+	}
+	return th, changed
 }
 
 // QueueUpsert is the full desired configuration for PUT semantics. State is
@@ -166,21 +412,34 @@ type QueueUpsert struct {
 
 // QueuePatch applies only non-nil fields.
 type QueuePatch struct {
-	State                   *QueueState
-	MaxDispatchesPerSecond  *float64
-	MaxDispatchesPerHour    *int
-	MaxBurstSize            *int
-	MaxConcurrentDispatches *int
-	RetryMaxAttempts        *int
-	RetryMaxRetryDuration   *time.Duration
-	RetryMinBackoff         *time.Duration
-	RetryMaxBackoff         *time.Duration
-	RetryMaxDoublings       *int
-	TargetBaseURL           *string
-	TargetMethod            *string
-	TargetHeaderOverrides   *map[string]string
-	SigningSecret           *string
-	DeadLetterQueue         *string
+	State                     *QueueState
+	MaxDispatchesPerSecond    *float64
+	MaxDispatchesPerHour      *int
+	MaxBurstSize              *int
+	MaxConcurrentDispatches   *int
+	RetryMaxAttempts          *int
+	RetryMaxRetryDuration     *time.Duration
+	RetryMinBackoff           *time.Duration
+	RetryMaxBackoff           *time.Duration
+	RetryMaxDoublings         *int
+	TargetBaseURL             *string
+	TargetMethod              *string
+	TargetHeaderOverrides     *map[string]string
+	SigningSecret             *string
+	DeadLetterQueue           *string
+	MinDispatchesPerHour      *int
+	MinDispatchesPerSecond    *float64
+	OverrideDuration          *time.Duration
+	RetryMaxCooldown          *time.Duration
+	RetryAfterUncounted       *bool
+	RetryMaxRetryAfterRetries *int
+
+	// RateOverride sets the rate override; ClearRateOverride removes it.
+	RateOverride      *RateOverride
+	ClearRateOverride bool
+	// ValidateOverride, when set, checks RateOverride against the merged
+	// config (inside the transaction, like Validate).
+	ValidateOverride func(QueueUpsert, RateOverride) error
 
 	// Validate, when set, is called with the merged config inside the
 	// transaction before anything is written; a non-nil error aborts the
@@ -204,6 +463,43 @@ func (p QueuePatch) ApplyRateLimits(r *RateLimits) {
 	}
 	if p.MaxConcurrentDispatches != nil {
 		r.MaxConcurrentDispatches = *p.MaxConcurrentDispatches
+	}
+	if p.MinDispatchesPerHour != nil {
+		r.MinDispatchesPerHour = *p.MinDispatchesPerHour
+	}
+	if p.MinDispatchesPerSecond != nil {
+		r.MinDispatchesPerSecond = *p.MinDispatchesPerSecond
+	}
+	if p.OverrideDuration != nil {
+		r.OverrideDuration = *p.OverrideDuration
+	}
+}
+
+// ApplyRetry merges the patch's retry fields into rc.
+func (p QueuePatch) ApplyRetry(rc *RetryConfig) {
+	if p.RetryMaxAttempts != nil {
+		rc.MaxAttempts = *p.RetryMaxAttempts
+	}
+	if p.RetryMaxRetryDuration != nil {
+		rc.MaxRetryDuration = *p.RetryMaxRetryDuration
+	}
+	if p.RetryMinBackoff != nil {
+		rc.MinBackoff = *p.RetryMinBackoff
+	}
+	if p.RetryMaxBackoff != nil {
+		rc.MaxBackoff = *p.RetryMaxBackoff
+	}
+	if p.RetryMaxDoublings != nil {
+		rc.MaxDoublings = *p.RetryMaxDoublings
+	}
+	if p.RetryMaxCooldown != nil {
+		rc.MaxCooldown = *p.RetryMaxCooldown
+	}
+	if p.RetryAfterUncounted != nil {
+		rc.RetryAfterUncounted = *p.RetryAfterUncounted
+	}
+	if p.RetryMaxRetryAfterRetries != nil {
+		rc.MaxRetryAfterRetries = *p.RetryMaxRetryAfterRetries
 	}
 }
 
@@ -238,6 +534,15 @@ type Task struct {
 	LastAttemptAt    *time.Time
 	LastStatus       int // 0 = none
 	LastError        string
+	ExpiresAt        *time.Time // nil = never expires
+	// RetryAfterRetries counts Retry-After responses that did not count as
+	// attempts (retry.retry_after_counts_as_attempt=false).
+	RetryAfterRetries int
+}
+
+// Expired reports whether the task can no longer start a delivery at now.
+func (t Task) Expired(now time.Time) bool {
+	return t.ExpiresAt != nil && !t.ExpiresAt.After(now)
 }
 
 type NewTask struct {
@@ -250,6 +555,7 @@ type NewTask struct {
 	DispatchDeadline time.Duration
 	RetryOverride    *RetryOverride
 	ScheduleTime     time.Time
+	ExpiresAt        *time.Time
 }
 
 type Attempt struct {
@@ -263,6 +569,10 @@ type Attempt struct {
 	ErrorKind      string
 	ErrorSnippet   string
 	Duration       time.Duration
+	// Uncounted (an OutcomeRetry for a Retry-After response that does not
+	// count as an attempt): FinishAttempt gives the attempt back
+	// (dispatch_count - 1) and bumps retry_after_retries instead.
+	Uncounted bool
 }
 
 // Attempt error kinds.
@@ -322,6 +632,9 @@ type QueueStats struct {
 	Errors1m        int64
 	Dispatched1h    int64
 	Errors1h        int64
+	Expired         int64 // expired tasks still kept (retention)
+	Expired1m       int64
+	Expired1h       int64
 }
 
 // Dispatcher-facing types.
@@ -346,6 +659,9 @@ const (
 	OutcomeSucceeded Outcome = iota
 	OutcomeFailed
 	OutcomeRetry
+	// OutcomeExpired ends the task as expired: its next attempt would start
+	// at or after its expires_at.
+	OutcomeExpired
 )
 
 // Event kinds emitted by the store for dispatcher wakeup. Events are a latency

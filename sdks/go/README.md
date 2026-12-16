@@ -34,6 +34,48 @@ pq.CreateTask(ctx, "account-42", pushq.TaskCreate{
 })
 ```
 
+### Rate-limited downstream APIs
+
+When the API you call answers `429`/`503` with `Retry-After`, the queue stops
+new deliveries for a while (a cooldown) and retries the same task when it
+ends. Let long cooldowns through and keep them from using up attempts:
+
+```go
+q := "instagram/1784/private_replies"
+pq.UpsertQueue(ctx, q, pushq.QueueConfig{
+    RateLimits: &pushq.RateLimits{MaxDispatchesPerHour: pushq.Int(500), MinDispatchesPerHour: pushq.Int(50)},
+    Retry: &pushq.Retry{MaxCooldownSeconds: pushq.Float64(3600),
+        RetryAfterCountsAsAttempt: pushq.Bool(false)},
+    Target: &pushq.Target{BaseURL: "https://api.example.com"},
+})
+
+// Slow a queue down for 6 hours, then go back to its base rate…
+pq.PatchQueue(ctx, q, pushq.QueueConfig{RateLimitOverride: &pushq.RateLimitOverride{
+    MaxDispatchesPerHour: pushq.Int(250), ExpiresInSeconds: pushq.Float64(21600)}}, "")
+// …or clear the override now (leaving both fields unset changes nothing).
+pq.PatchQueue(ctx, q, pushq.QueueConfig{ClearRateLimitOverride: true}, "")
+
+st, _ := pq.GetQueue(ctx, q)
+fmt.Println(st.CooldownUntil, st.EffectiveRateLimits.MaxDispatchesPerHour)
+pq.ResumeQueue(ctx, q) // also ends a cooldown early
+```
+
+Your handler can also halve the rate itself by adding `Pushq-Rate-Factor: 0.5`
+to its 429/503 response.
+
+### Expiring tasks
+
+A task that hasn't started a delivery by its expiry is never delivered: it
+goes to the dead-letter queue (reason `expired`) or ends in state `expired`.
+
+```go
+pq.CreateTask(ctx, q, pushq.TaskCreate{
+    Path:               "/reply",
+    JSONBody:           map[string]any{"comment_id": "c1"},
+    ExpireAfterSeconds: pushq.Float64(7 * 86400), // or ExpiresAt: &t
+})
+```
+
 ## Verify deliveries
 
 ```go

@@ -16,7 +16,10 @@ type queueState struct {
 	cfg      store.Queue
 	limiter  *rate.Limiter
 	inflight int
-	cooldown time.Time // 429/503 claim cooldown
+	cooldown time.Time // 429/503 Retry-After cooldown (from the stored queue)
+	// overrideUntil is when the active rate override expires (zero = none);
+	// the limiter switches back to the base rate then.
+	overrideUntil time.Time
 	// nextReady is the earliest known pending schedule_time. zero + !hasWork
 	// means "no known pending work" (queue left the heap; events or
 	// reconcile re-add it).
@@ -26,21 +29,50 @@ type queueState struct {
 	heapIdx int // -1 when not in heap
 }
 
-func newQueueState(cfg store.Queue) *queueState {
+func newQueueState(cfg store.Queue, now time.Time) *queueState {
 	qs := &queueState{cfg: cfg, heapIdx: -1}
-	qs.applyConfig(cfg)
+	qs.applyConfig(cfg, now)
 	return qs
 }
 
-func (qs *queueState) applyConfig(cfg store.Queue) {
+// applyConfig adopts a stored queue: its config, its cooldown (the store is
+// the authority, so a :resume that cleared it takes effect here), and the
+// rate limits in force now.
+func (qs *queueState) applyConfig(cfg store.Queue, now time.Time) {
 	qs.cfg = cfg
-	limit := rate.Limit(cfg.RateLimits.MaxDispatchesPerSecond)
-	burst := cfg.RateLimits.EffectiveBurst()
+	qs.cooldown = time.Time{}
+	if cfg.Throttle.CooldownUntil != nil {
+		qs.cooldown = *cfg.Throttle.CooldownUntil
+	}
+	qs.setRate(now)
+}
+
+// setRate points the limiter at the rate in force at now: the active
+// override, or the base rate limits.
+func (qs *queueState) setRate(now time.Time) {
+	eff := qs.cfg.EffectiveRateLimits(now)
+	qs.overrideUntil = time.Time{}
+	if o := qs.cfg.ActiveOverride(now); o != nil {
+		qs.overrideUntil = o.ExpiresAt
+	}
+	limit := rate.Limit(eff.MaxDispatchesPerSecond)
+	burst := eff.EffectiveBurst()
 	if qs.limiter == nil {
 		qs.limiter = rate.NewLimiter(limit, burst)
-	} else {
-		qs.limiter.SetLimit(limit)
-		qs.limiter.SetBurst(burst)
+		return
+	}
+	if qs.limiter.Limit() != limit {
+		qs.limiter.SetLimitAt(now, limit)
+	}
+	if qs.limiter.Burst() != burst {
+		qs.limiter.SetBurstAt(now, burst)
+	}
+}
+
+// expireOverride switches back to the base rate once the override ends.
+func (qs *queueState) expireOverride(now time.Time) {
+	if !qs.overrideUntil.IsZero() && !now.Before(qs.overrideUntil) {
+		qs.setRate(now)
 	}
 }
 
@@ -51,6 +83,7 @@ func (qs *queueState) effectiveWake(now time.Time) time.Time {
 	if !qs.hasWork || qs.cfg.State != store.QueueRunning {
 		return time.Time{}
 	}
+	qs.expireOverride(now)
 	if qs.inflight >= qs.cfg.RateLimits.MaxConcurrentDispatches {
 		return time.Time{} // re-added when a worker completes
 	}
@@ -58,7 +91,13 @@ func (qs *queueState) effectiveWake(now time.Time) time.Time {
 	if qs.cooldown.After(wake) {
 		wake = qs.cooldown
 	}
-	if t := qs.tokenReadyAt(now); t.After(wake) {
+	t := qs.tokenReadyAt(now)
+	if !qs.overrideUntil.IsZero() && t.After(qs.overrideUntil) {
+		// The base rate returns before a token would come at the override
+		// rate: wake then and recompute.
+		t = qs.overrideUntil
+	}
+	if t.After(wake) {
 		wake = t
 	}
 	return wake
@@ -86,6 +125,7 @@ func (qs *queueState) budget(now time.Time, claimCap, globalAvail int) int {
 	if qs.cooldown.After(now) || qs.nextReady.After(now) {
 		return 0
 	}
+	qs.expireOverride(now)
 	n := int(qs.limiter.TokensAt(now))
 	if c := qs.cfg.RateLimits.MaxConcurrentDispatches - qs.inflight; c < n {
 		n = c

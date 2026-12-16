@@ -63,8 +63,8 @@ func scrub(r *http.Request, s string) string {
 	return s
 }
 
-func queueOut(r *http.Request, q store.Queue) types.QueueResponse {
-	resp := queueToResponse(q)
+func (s *Server) queueOut(r *http.Request, q store.Queue) types.QueueResponse {
+	resp := queueToResponse(q, s.Now())
 	resp.Name = outName(r, resp.Name)
 	resp.DeadLetterQueue = outName(r, resp.DeadLetterQueue)
 	return resp

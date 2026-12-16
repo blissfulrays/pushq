@@ -13,6 +13,71 @@ export interface RateLimits {
   maxBurstSize?: number;
   /** Max concurrent in-flight dispatches. Default 1000. */
   maxConcurrentDispatches?: number;
+  /**
+   * Lowest rate a `Pushq-Rate-Factor` response header can lower an hourly
+   * queue to. Default 1. Only with `maxDispatchesPerHour`.
+   */
+  minDispatchesPerHour?: number;
+  /**
+   * Lowest rate a `Pushq-Rate-Factor` response header can lower a per-second
+   * queue to. Default one per hour (1/3600). Not with `maxDispatchesPerHour`;
+   * use `minDispatchesPerHour`.
+   */
+  minDispatchesPerSecond?: number;
+  /**
+   * How long an override set by a `Pushq-Rate-Factor` response header lasts;
+   * each new factor restarts it. Default 21600 (6 hours), up to 2592000 (30 days).
+   */
+  overrideDurationSeconds?: number;
+}
+
+/**
+ * A temporary rate that replaces the queue's base rate until it expires. Set
+ * it with `patchQueue(name, { rateLimitOverride: {...} })`, clear it with
+ * `rateLimitOverride: null`; leaving it out changes nothing. Give the rate in
+ * the queue's unit (`maxDispatchesPerHour` on an hourly queue, otherwise
+ * `maxDispatchesPerSecond` and optionally `maxBurstSize`) and either
+ * `expiresInSeconds` or `expiresAt` (at most 30 days ahead).
+ */
+export interface RateLimitOverride {
+  maxDispatchesPerSecond?: number;
+  maxDispatchesPerHour?: number;
+  maxBurstSize?: number;
+  /** Seconds from now. Exclusive with expiresAt. */
+  expiresInSeconds?: number;
+  /** Exclusive with expiresInSeconds. */
+  expiresAt?: Date | string;
+}
+
+/** The temporary rate in force on a queue (see {@link RateLimitOverride}). */
+export interface ActiveRateLimitOverride {
+  maxDispatchesPerSecond: number;
+  /** Set only on an hourly queue. */
+  maxDispatchesPerHour?: number;
+  maxBurstSize: number;
+  expiresAt: Date;
+  /** "api": set with patchQueue. "response": set by a `Pushq-Rate-Factor` response header. */
+  source: "api" | "response";
+}
+
+/** The rate limits dispatching uses now: the override while active, else the queue's rateLimits. */
+export interface EffectiveRateLimits {
+  maxDispatchesPerSecond: number;
+  /** Set only when the effective rate is hourly. */
+  maxDispatchesPerHour?: number;
+  maxBurstSize: number;
+  maxConcurrentDispatches: number;
+}
+
+/** The 429/503 response with Retry-After that set a queue's cooldown. */
+export interface Cooldown {
+  /** 429 or 503. */
+  status: number;
+  /** The task whose response set it. */
+  taskId: string;
+  startedAt: Date;
+  /** When it ends or ended (the time of the resumeQueue that ended it early). */
+  until: Date;
 }
 
 /** Retry configuration (GCP Cloud Tasks semantics). */
@@ -25,6 +90,21 @@ export interface RetryConfig {
   maxBackoffSeconds?: number;
   /** Interval doubles this many times, then grows linearly, capped at maxBackoff. */
   maxDoublings?: number;
+  /**
+   * Queue only (ignored on a task's retry override): longest a 429/503 with
+   * Retry-After stops the queue, 0–86400. Default 30.
+   */
+  maxCooldownSeconds?: number;
+  /**
+   * Queue only: whether a 429/503 with Retry-After counts toward maxAttempts.
+   * Default true; `false` is sent as is.
+   */
+  retryAfterCountsAsAttempt?: boolean;
+  /**
+   * Queue only: with `retryAfterCountsAsAttempt: false`, how many uncounted
+   * Retry-After retries a task may have before it fails, 1–10000. Default 100.
+   */
+  maxRetryAfterRetries?: number;
 }
 
 export interface Target {
@@ -50,6 +130,12 @@ export interface QueueConfig {
 
 export interface QueuePatch extends QueueConfig {
   state?: "running" | "paused" | "disabled";
+  /**
+   * Set a temporary rate (an object), clear it (`null`), or leave it
+   * unchanged (omitted/undefined). Changing `rateLimits` during an override
+   * changes only the base rate.
+   */
+  rateLimitOverride?: RateLimitOverride | null;
 }
 
 export interface Queue {
@@ -59,8 +145,23 @@ export interface Queue {
    * `maxDispatchesPerHour` is set only when the queue uses an hourly rate;
    * `maxDispatchesPerSecond` is then derived from it (per hour / 3600).
    */
-  rateLimits: Required<Omit<RateLimits, "maxDispatchesPerHour">> & { maxDispatchesPerHour?: number };
+  rateLimits: Required<Omit<RateLimits, "maxDispatchesPerHour" | "minDispatchesPerHour">> & {
+    maxDispatchesPerHour?: number;
+    /** Set only in hourly mode; `minDispatchesPerSecond` is then derived from it. */
+    minDispatchesPerHour?: number;
+  };
   retry: Required<RetryConfig>;
+  /** The temporary rate in force, if any. */
+  rateLimitOverride?: ActiveRateLimitOverride;
+  /** What dispatching uses now: the override while active, else rateLimits. */
+  effectiveRateLimits?: EffectiveRateLimits;
+  /**
+   * While a 429/503 Retry-After cooldown runs, no new deliveries start before
+   * this time. resumeQueue ends it early.
+   */
+  cooldownUntil?: Date;
+  /** The response that set the current or most recent cooldown. */
+  lastCooldown?: Cooldown;
   target: {
     baseUrl?: string;
     method?: string;
@@ -87,6 +188,10 @@ export interface QueueStats {
   dispatchedLast1h: number;
   errorsLast1h: number;
   lastPurge?: Date;
+  /** Expired tasks still kept (removed with failed tasks, per retention). */
+  expired: number;
+  expiredLast1m: number;
+  expiredLast1h: number;
 }
 
 export interface TaskCreate {
@@ -115,6 +220,15 @@ export interface TaskCreate {
   /** Per-task override of the queue retry config (any subset). */
   retry?: RetryConfig;
   /**
+   * If the task hasn't started a delivery by this time it is never delivered:
+   * it goes to the dead-letter queue (reason "expired") or ends in state
+   * "expired". Must be in the future and after the schedule time. Exclusive
+   * with expireAfterSeconds.
+   */
+  expiresAt?: Date | string;
+  /** expiresAt as seconds from task creation. Exclusive with expiresAt. */
+  expireAfterSeconds?: number;
+  /**
    * Create the queue from this config if it doesn't exist yet. An existing
    * queue is used unchanged: the config is never applied to it. `{}` creates
    * the queue with server defaults. Not allowed on items of createTasks; pass
@@ -132,7 +246,7 @@ export interface CreateTasksOptions {
 export interface Task {
   id: string;
   queue: string;
-  state: "pending" | "running" | "succeeded" | "failed";
+  state: "pending" | "running" | "succeeded" | "failed" | "expired";
   url: string;
   method: string;
   headers?: Record<string, string>;
@@ -147,6 +261,10 @@ export interface Task {
   firstAttemptAt?: Date;
   finishedAt?: Date;
   lastAttempt?: { at: Date; status?: number; error?: string };
+  /** Never delivered from this time on (state "expired"). */
+  expiresAt?: Date;
+  /** Retries after 429/503 Retry-After that didn't count as attempts. */
+  retryAfterRetries: number;
 }
 
 export interface Attempt {
@@ -166,7 +284,7 @@ export interface BatchResult {
 }
 
 export interface ListTasksParams {
-  state?: "pending" | "running" | "succeeded" | "failed";
+  state?: "pending" | "running" | "succeeded" | "failed" | "expired";
   idPrefix?: string;
   view?: "basic" | "full";
   pageSize?: number;

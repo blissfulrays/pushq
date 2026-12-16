@@ -231,4 +231,60 @@ public class IntegrationTests : IClassFixture<PushqServer>, IDisposable
         var gone = await Assert.ThrowsAsync<PushqException>(() => _client.GetQueueAsync(queue));
         Assert.Equal(404, gone.Status);
     }
+
+    [IntegrationFact]
+    public async Task RateLimitOverrideRetryAfterSettingsAndExpiry()
+    {
+        const string queue = "dotnet/throttle";
+        var q = await _client.UpsertQueueAsync(queue, new QueueConfig
+        {
+            RateLimits = new RateLimits { MaxDispatchesPerHour = 500, MinDispatchesPerHour = 50, OverrideDurationSeconds = 21600 },
+            Retry = new RetryConfig { MaxCooldownSeconds = 3600, RetryAfterCountsAsAttempt = false, MaxRetryAfterRetries = 100 },
+            Target = new Target { BaseUrl = _receiverUrl },
+        });
+        await _client.PauseQueueAsync(queue); // keep the tasks below undelivered
+        Assert.Equal(50, q.RateLimits.MinDispatchesPerHour);
+        Assert.Equal(21600, q.RateLimits.OverrideDurationSeconds);
+        Assert.Equal(3600, q.Retry.MaxCooldownSeconds);
+        Assert.False(q.Retry.RetryAfterCountsAsAttempt);
+        Assert.Equal(100, q.Retry.MaxRetryAfterRetries);
+        Assert.Null(q.RateLimitOverride);
+        Assert.Null(q.CooldownUntil);
+        Assert.Equal(500, q.EffectiveRateLimits?.MaxDispatchesPerHour);
+
+        var set = await _client.PatchQueueAsync(queue, new QueuePatch
+        {
+            RateLimitOverride = new RateLimitOverride { MaxDispatchesPerHour = 250, ExpiresInSeconds = 3600 },
+        });
+        Assert.NotNull(set.RateLimitOverride);
+        Assert.Equal(250, set.RateLimitOverride!.MaxDispatchesPerHour);
+        Assert.Equal("api", set.RateLimitOverride.Source);
+        Assert.NotNull(set.RateLimitOverride.ExpiresAt);
+        Assert.Equal(250, set.EffectiveRateLimits?.MaxDispatchesPerHour);
+        Assert.Equal(500, set.RateLimits.MaxDispatchesPerHour);
+
+        // A patch without the override leaves it alone; ClearRateLimitOverride removes it.
+        var kept = await _client.PatchQueueAsync(queue, new QueuePatch { RateLimits = new RateLimits { MaxConcurrentDispatches = 5 } });
+        Assert.NotNull(kept.RateLimitOverride);
+        var cleared = await _client.PatchQueueAsync(queue, new QueuePatch { ClearRateLimitOverride = true });
+        Assert.Null(cleared.RateLimitOverride);
+        Assert.Equal(500, cleared.EffectiveRateLimits?.MaxDispatchesPerHour);
+
+        var expiresAt = DateTimeOffset.UtcNow.AddHours(2);
+        var t1 = await _client.CreateTaskAsync(queue, new TaskCreate { Path = "/x", ExpiresAt = expiresAt });
+        Assert.NotNull(t1.ExpiresAt);
+        Assert.True((t1.ExpiresAt!.Value - expiresAt).Duration() < TimeSpan.FromSeconds(1));
+        Assert.Equal(0, t1.RetryAfterRetries);
+        var t2 = await _client.CreateTaskAsync(queue, new TaskCreate { Path = "/x", ExpireAfter = TimeSpan.FromHours(1) });
+        Assert.NotNull(t2.ExpiresAt);
+        var batch = await _client.CreateTasksAsync(queue, new[] { new TaskCreate { Path = "/x", ExpireAfter = TimeSpan.FromMinutes(10) } });
+        Assert.NotNull(batch[0].Task?.ExpiresAt);
+
+        var expired = await _client.ListTasksAsync(queue, new ListTasksOptions { State = TaskState.Expired });
+        Assert.Empty(expired.Items);
+        var stats = await _client.GetQueueStatsAsync(queue);
+        Assert.Equal(0, stats.Expired);
+
+        await _client.DeleteQueueAsync(queue);
+    }
 }

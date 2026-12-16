@@ -252,12 +252,12 @@ func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
 	}
 	switch st := qp.Get("state"); st {
 	case "":
-	case "pending", "succeeded", "failed":
+	case "pending", "succeeded", "failed", "expired":
 		opts.State = store.TaskState(st)
 	case "running":
 		opts.State = store.TaskLeased
 	default:
-		s.writeErr(w, r, errf("state must be pending, running, succeeded, or failed"))
+		s.writeErr(w, r, errf("state must be pending, running, succeeded, failed, or expired"))
 		return
 	}
 	if v := qp.Get("page_size"); v != "" {

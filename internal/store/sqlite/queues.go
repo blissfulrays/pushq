@@ -15,7 +15,12 @@ import (
 const queueCols = `id, name, state, max_dispatches_per_second, max_dispatches_per_hour, max_burst_size, max_concurrent_dispatches,
 retry_max_attempts, retry_max_duration_ms, retry_min_backoff_ms, retry_max_backoff_ms, retry_max_doublings,
 target_base_url, target_method, target_headers, signing_secret, dead_letter_queue,
-purged_at, config_version, created_at, updated_at`
+purged_at, config_version, created_at, updated_at,
+retry_max_cooldown_ms, retry_after_uncounted, retry_max_retry_after_retries,
+min_dispatches_per_second, min_dispatches_per_hour, rate_override_duration_ms,
+cooldown_until, cooldown_started_at, cooldown_status, cooldown_task_id,
+rate_override_per_second, rate_override_per_hour, rate_override_burst, rate_override_expires_at, rate_override_source,
+rate_factor_applied_at, rate_factor_window_until`
 
 type rowScanner interface{ Scan(dest ...any) error }
 
@@ -26,14 +31,43 @@ func scanQueue(r rowScanner) (store.Queue, error) {
 	var baseURL, method, headersJSON, secret, dlq sql.NullString
 	var purged sql.NullInt64
 	var created, updated int64
+	var maxCooldownMS int64
+	var minPerSecond, ovPerSecond sql.NullFloat64
+	var minPerHour, ovDurMS, cdUntil, cdStarted, cdStatus, ovPerHour, ovBurst, ovExpires, factorAt, factorWindow sql.NullInt64
+	var cdTask, ovSource sql.NullString
 	err := r.Scan(&q.ID, &q.Name, &q.State,
 		&q.RateLimits.MaxDispatchesPerSecond, &perHour, &burst, &q.RateLimits.MaxConcurrentDispatches,
 		&q.Retry.MaxAttempts, &maxDurMS, &minBackMS, &maxBackMS, &q.Retry.MaxDoublings,
 		&baseURL, &method, &headersJSON, &secret, &dlq,
-		&purged, &q.ConfigVersion, &created, &updated)
+		&purged, &q.ConfigVersion, &created, &updated,
+		&maxCooldownMS, &q.Retry.RetryAfterUncounted, &q.Retry.MaxRetryAfterRetries,
+		&minPerSecond, &minPerHour, &ovDurMS,
+		&cdUntil, &cdStarted, &cdStatus, &cdTask,
+		&ovPerSecond, &ovPerHour, &ovBurst, &ovExpires, &ovSource,
+		&factorAt, &factorWindow)
 	if err != nil {
 		return q, err
 	}
+	q.Retry.MaxCooldown = time.Duration(maxCooldownMS) * time.Millisecond
+	q.RateLimits.MinDispatchesPerSecond = minPerSecond.Float64
+	q.RateLimits.MinDispatchesPerHour = int(minPerHour.Int64)
+	q.RateLimits.OverrideDuration = time.Duration(ovDurMS.Int64) * time.Millisecond
+	th := &q.Throttle
+	th.CooldownUntil = scanNullableMS(cdUntil)
+	th.CooldownStartedAt = scanNullableMS(cdStarted)
+	th.CooldownStatus = int(cdStatus.Int64)
+	th.CooldownTaskID = cdTask.String
+	if ovExpires.Valid {
+		th.RateOverride = &store.RateOverride{
+			MaxDispatchesPerSecond: ovPerSecond.Float64,
+			MaxDispatchesPerHour:   int(ovPerHour.Int64),
+			MaxBurstSize:           int(ovBurst.Int64),
+			ExpiresAt:              fromMS(ovExpires.Int64),
+			Source:                 ovSource.String,
+		}
+	}
+	th.FactorAppliedAt = scanNullableMS(factorAt)
+	th.FactorWindowUntil = scanNullableMS(factorWindow)
 	if perHour.Valid {
 		q.RateLimits.MaxDispatchesPerHour = int(perHour.Int64)
 	}
@@ -104,21 +138,48 @@ func insertQueueArgs(u store.QueueUpsert, now time.Time) ([]any, error) {
 		return nil, err
 	}
 	burst, perHour := nullableRateLimits(u.RateLimits)
-	return []any{
+	args := []any{
 		u.Name, u.RateLimits.MaxDispatchesPerSecond, perHour, burst, u.RateLimits.MaxConcurrentDispatches,
 		u.Retry.MaxAttempts, u.Retry.MaxRetryDuration.Milliseconds(), u.Retry.MinBackoff.Milliseconds(),
 		u.Retry.MaxBackoff.Milliseconds(), u.Retry.MaxDoublings,
 		nullableStr(u.Target.BaseURL), nullableStr(u.Target.Method), headers,
 		nullableStr(u.Target.SigningSecret), nullableStr(u.DeadLetterQueue),
-		ms(now), ms(now),
-	}, nil
+	}
+	args = append(args, extraConfigArgs(u)...)
+	return append(args, ms(now), ms(now)), nil
 }
+
+// extraConfigArgs are the Retry-After and rate-factor settings, in
+// extraConfigCols order.
+func extraConfigArgs(u store.QueueUpsert) []any {
+	var minPerSecond, minPerHour, ovDur any
+	if u.RateLimits.MinDispatchesPerSecond > 0 {
+		minPerSecond = u.RateLimits.MinDispatchesPerSecond
+	}
+	if u.RateLimits.MinDispatchesPerHour > 0 {
+		minPerHour = u.RateLimits.MinDispatchesPerHour
+	}
+	if u.RateLimits.OverrideDuration > 0 {
+		ovDur = u.RateLimits.OverrideDuration.Milliseconds()
+	}
+	return []any{
+		u.Retry.MaxCooldown.Milliseconds(), u.Retry.RetryAfterUncounted, u.Retry.ResolvedMaxRetryAfterRetries(),
+		minPerSecond, minPerHour, ovDur,
+	}
+}
+
+const extraConfigCols = `retry_max_cooldown_ms, retry_after_uncounted, retry_max_retry_after_retries,
+min_dispatches_per_second, min_dispatches_per_hour, rate_override_duration_ms`
+
+const extraConfigSet = `retry_max_cooldown_ms=?, retry_after_uncounted=?, retry_max_retry_after_retries=?,
+min_dispatches_per_second=?, min_dispatches_per_hour=?, rate_override_duration_ms=?`
 
 const insertQueueSQL = `INSERT INTO queues (
 name, max_dispatches_per_second, max_dispatches_per_hour, max_burst_size, max_concurrent_dispatches,
 retry_max_attempts, retry_max_duration_ms, retry_min_backoff_ms, retry_max_backoff_ms, retry_max_doublings,
 target_base_url, target_method, target_headers, signing_secret, dead_letter_queue,
-created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+` + extraConfigCols + `,
+created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 func (s *Store) CreateQueue(ctx context.Context, u store.QueueUpsert, now time.Time) (store.Queue, error) {
 	args, err := insertQueueArgs(u, now)
@@ -204,17 +265,20 @@ func (s *Store) UpsertQueue(ctx context.Context, u store.QueueUpsert, now time.T
 		return store.Queue{}, 0, err
 	}
 	burst, perHour := nullableRateLimits(u.RateLimits)
-	_, err = tx.ExecContext(ctx, `UPDATE queues SET
-		max_dispatches_per_second=?, max_dispatches_per_hour=?, max_burst_size=?, max_concurrent_dispatches=?,
-		retry_max_attempts=?, retry_max_duration_ms=?, retry_min_backoff_ms=?, retry_max_backoff_ms=?, retry_max_doublings=?,
-		target_base_url=?, target_method=?, target_headers=?, signing_secret=?, dead_letter_queue=?,
-		config_version=config_version+1, updated_at=? WHERE name=?`,
+	args := []any{
 		u.RateLimits.MaxDispatchesPerSecond, perHour, burst, u.RateLimits.MaxConcurrentDispatches,
 		u.Retry.MaxAttempts, u.Retry.MaxRetryDuration.Milliseconds(), u.Retry.MinBackoff.Milliseconds(),
 		u.Retry.MaxBackoff.Milliseconds(), u.Retry.MaxDoublings,
 		nullableStr(u.Target.BaseURL), nullableStr(u.Target.Method), headers,
 		nullableStr(u.Target.SigningSecret), nullableStr(u.DeadLetterQueue),
-		ms(now), u.Name)
+	}
+	args = append(append(args, extraConfigArgs(u)...), ms(now), u.Name)
+	_, err = tx.ExecContext(ctx, `UPDATE queues SET
+		max_dispatches_per_second=?, max_dispatches_per_hour=?, max_burst_size=?, max_concurrent_dispatches=?,
+		retry_max_attempts=?, retry_max_duration_ms=?, retry_min_backoff_ms=?, retry_max_backoff_ms=?, retry_max_doublings=?,
+		target_base_url=?, target_method=?, target_headers=?, signing_secret=?, dead_letter_queue=?,
+		`+extraConfigSet+`,
+		config_version=config_version+1, updated_at=? WHERE name=?`, args...)
 	if err != nil {
 		return store.Queue{}, 0, err
 	}
@@ -250,21 +314,7 @@ func (s *Store) PatchQueue(ctx context.Context, name string, p store.QueuePatch,
 		state = *p.State
 	}
 	p.ApplyRateLimits(&u.RateLimits)
-	if p.RetryMaxAttempts != nil {
-		u.Retry.MaxAttempts = *p.RetryMaxAttempts
-	}
-	if p.RetryMaxRetryDuration != nil {
-		u.Retry.MaxRetryDuration = *p.RetryMaxRetryDuration
-	}
-	if p.RetryMinBackoff != nil {
-		u.Retry.MinBackoff = *p.RetryMinBackoff
-	}
-	if p.RetryMaxBackoff != nil {
-		u.Retry.MaxBackoff = *p.RetryMaxBackoff
-	}
-	if p.RetryMaxDoublings != nil {
-		u.Retry.MaxDoublings = *p.RetryMaxDoublings
-	}
+	p.ApplyRetry(&u.Retry)
 	if p.TargetBaseURL != nil {
 		u.Target.BaseURL = *p.TargetBaseURL
 	}
@@ -286,7 +336,15 @@ func (s *Store) PatchQueue(ctx context.Context, name string, p store.QueuePatch,
 			return store.Queue{}, err
 		}
 	}
-	if sameConfig(q, u) && state == q.State {
+	if p.RateOverride != nil && p.ValidateOverride != nil {
+		if err := p.ValidateOverride(u, *p.RateOverride); err != nil {
+			return store.Queue{}, err
+		}
+	}
+	// state=running is a resume: it also ends a cooldown.
+	resume := p.State != nil && *p.State == store.QueueRunning && q.CoolingDown(now)
+	overrideChange := p.RateOverride != nil || (p.ClearRateOverride && q.Throttle.RateOverride != nil)
+	if sameConfig(q, u) && state == q.State && !overrideChange && !resume {
 		return q, nil
 	}
 
@@ -295,20 +353,39 @@ func (s *Store) PatchQueue(ctx context.Context, name string, p store.QueuePatch,
 		return store.Queue{}, err
 	}
 	burst, perHour := nullableRateLimits(u.RateLimits)
-	_, err = tx.ExecContext(ctx, `UPDATE queues SET
-		state=?, max_dispatches_per_second=?, max_dispatches_per_hour=?, max_burst_size=?, max_concurrent_dispatches=?,
-		retry_max_attempts=?, retry_max_duration_ms=?, retry_min_backoff_ms=?, retry_max_backoff_ms=?, retry_max_doublings=?,
-		target_base_url=?, target_method=?, target_headers=?, signing_secret=?, dead_letter_queue=?,
-		config_version=config_version+1, updated_at=? WHERE name=?`,
+	args := []any{
 		string(state),
 		u.RateLimits.MaxDispatchesPerSecond, perHour, burst, u.RateLimits.MaxConcurrentDispatches,
 		u.Retry.MaxAttempts, u.Retry.MaxRetryDuration.Milliseconds(), u.Retry.MinBackoff.Milliseconds(),
 		u.Retry.MaxBackoff.Milliseconds(), u.Retry.MaxDoublings,
 		nullableStr(u.Target.BaseURL), nullableStr(u.Target.Method), headers,
 		nullableStr(u.Target.SigningSecret), nullableStr(u.DeadLetterQueue),
-		ms(now), name)
+	}
+	args = append(append(args, extraConfigArgs(u)...), ms(now), name)
+	_, err = tx.ExecContext(ctx, `UPDATE queues SET
+		state=?, max_dispatches_per_second=?, max_dispatches_per_hour=?, max_burst_size=?, max_concurrent_dispatches=?,
+		retry_max_attempts=?, retry_max_duration_ms=?, retry_min_backoff_ms=?, retry_max_backoff_ms=?, retry_max_doublings=?,
+		target_base_url=?, target_method=?, target_headers=?, signing_secret=?, dead_letter_queue=?,
+		`+extraConfigSet+`,
+		config_version=config_version+1, updated_at=? WHERE name=?`, args...)
 	if err != nil {
 		return store.Queue{}, err
+	}
+	if overrideChange {
+		th := q.Throttle
+		th.RateOverride = p.RateOverride
+		if th.RateOverride == nil {
+			// Cleared: a later factor starts from the base rate again.
+			th.FactorAppliedAt, th.FactorWindowUntil = nil, nil
+		}
+		if err := writeThrottle(ctx, tx, q.ID, th); err != nil {
+			return store.Queue{}, err
+		}
+	}
+	if resume {
+		if err := endCooldown(ctx, tx, q, now); err != nil {
+			return store.Queue{}, err
+		}
 	}
 	out, err := s.getQueueTx(ctx, tx, name)
 	if err != nil {
@@ -482,13 +559,19 @@ func (s *Store) SetQueueState(ctx context.Context, name string, state store.Queu
 	if state == store.QueuePaused && q.State == store.QueueDisabled {
 		return store.Queue{}, fmt.Errorf("%w: cannot pause a disabled queue", store.ErrFailedPrecondition)
 	}
-	if q.State == state {
+	resume := state == store.QueueRunning && q.CoolingDown(now)
+	if q.State == state && !resume {
 		return q, nil
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE queues SET state=?, config_version=config_version+1, updated_at=? WHERE name=?`,
 		string(state), ms(now), name); err != nil {
 		return store.Queue{}, err
+	}
+	if resume {
+		if err := endCooldown(ctx, tx, q, now); err != nil {
+			return store.Queue{}, err
+		}
 	}
 	out, err := s.getQueueTx(ctx, tx, name)
 	if err != nil {
@@ -546,18 +629,22 @@ func (s *Store) QueueStats(ctx context.Context, name, idPrefix string, now time.
 		COALESCE(SUM(CASE WHEN state='pending' AND schedule_time <= ? THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN state='succeeded' THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN state='failed' AND end_reason IS NULL THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN state='pending' AND schedule_time > ? THEN 1 ELSE 0 END),0),
-		MIN(CASE WHEN state='pending' AND schedule_time <= ? THEN schedule_time END)
+		MIN(CASE WHEN state='pending' AND schedule_time <= ? THEN schedule_time END),
+		COALESCE(SUM(CASE WHEN state='failed' AND end_reason='expired' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN state='failed' AND end_reason='expired' AND finished_at > ? THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN state='failed' AND end_reason='expired' AND finished_at > ? THEN 1 ELSE 0 END),0)
 		FROM tasks WHERE queue_id=? AND state != 'deleted' AND created_at > ?`
-	args := []any{ms(now), ms(now), ms(now), q.ID, purgedMS}
+	args := []any{ms(now), ms(now), ms(now), ms(now.Add(-time.Minute)), ms(now.Add(-time.Hour)), q.ID, purgedMS}
 	if idPrefix != "" {
 		query += ` AND task_id LIKE ? ESCAPE '\'`
 		args = append(args, escapeLike(idPrefix)+"%")
 	}
 	var oldest sql.NullInt64
 	if err := s.read.QueryRowContext(ctx, query, args...).Scan(
-		&st.Pending, &st.Running, &st.Succeeded, &st.Failed, &st.ScheduledFuture, &oldest); err != nil {
+		&st.Pending, &st.Running, &st.Succeeded, &st.Failed, &st.ScheduledFuture, &oldest,
+		&st.Expired, &st.Expired1m, &st.Expired1h); err != nil {
 		return st, err
 	}
 	st.OldestDueAt = scanNullableMS(oldest)
@@ -603,4 +690,74 @@ func nullableRateLimits(r store.RateLimits) (burst, perHour any) {
 		perHour = r.MaxDispatchesPerHour
 	}
 	return burst, perHour
+}
+
+// Throttle merges one 429/503 response into the queue's throttle state.
+func (s *Store) Throttle(ctx context.Context, queueID int64, in store.ThrottleInput) (store.Queue, error) {
+	tx, err := s.write.BeginTx(ctx, nil)
+	if err != nil {
+		return store.Queue{}, err
+	}
+	defer tx.Rollback()
+	q, err := scanQueue(tx.QueryRowContext(ctx, `SELECT `+queueCols+` FROM queues WHERE id = ?`, queueID))
+	if err == sql.ErrNoRows {
+		return q, store.ErrNotFound
+	}
+	if err != nil {
+		return q, err
+	}
+	th, changed := store.ApplyThrottle(q, in)
+	if !changed {
+		return q, tx.Commit()
+	}
+	if err := writeThrottle(ctx, tx, q.ID, th); err != nil {
+		return store.Queue{}, err
+	}
+	q, err = scanQueue(tx.QueryRowContext(ctx, `SELECT `+queueCols+` FROM queues WHERE id = ?`, queueID))
+	if err != nil {
+		return q, err
+	}
+	return q, tx.Commit()
+}
+
+// writeThrottle stores a queue's throttle state and bumps config_version so
+// the dispatcher can tell newer snapshots from older ones. updated_at is
+// left alone: this is runtime state, not configuration.
+func writeThrottle(ctx context.Context, tx *sql.Tx, queueID int64, th store.QueueThrottle) error {
+	var ovPerSecond, ovPerHour, ovBurst, ovExpires, ovSource any
+	if o := th.RateOverride; o != nil {
+		ovPerSecond, ovExpires, ovSource = o.MaxDispatchesPerSecond, ms(o.ExpiresAt), o.Source
+		if o.MaxDispatchesPerHour > 0 {
+			ovPerHour = o.MaxDispatchesPerHour
+		}
+		if o.MaxBurstSize > 0 {
+			ovBurst = o.MaxBurstSize
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE queues SET
+		cooldown_until=?, cooldown_started_at=?, cooldown_status=?, cooldown_task_id=?,
+		rate_override_per_second=?, rate_override_per_hour=?, rate_override_burst=?,
+		rate_override_expires_at=?, rate_override_source=?,
+		rate_factor_applied_at=?, rate_factor_window_until=?,
+		config_version=config_version+1 WHERE id=?`,
+		nullableMS(th.CooldownUntil), nullableMS(th.CooldownStartedAt), lastStatusOrNil(th.CooldownStatus),
+		nullableStr(th.CooldownTaskID),
+		ovPerSecond, ovPerHour, ovBurst, ovExpires, ovSource,
+		nullableMS(th.FactorAppliedAt), nullableMS(th.FactorWindowUntil), queueID)
+	return err
+}
+
+// endCooldown clears a running cooldown (the last cooldown's reason stays)
+// and moves the tasks it held to now: pending tasks last answered 429/503
+// and scheduled inside the cooldown.
+func endCooldown(ctx context.Context, tx *sql.Tx, q store.Queue, now time.Time) error {
+	until := *q.Throttle.CooldownUntil
+	if _, err := tx.ExecContext(ctx, `UPDATE queues SET cooldown_until=?, config_version=config_version+1 WHERE id=?`,
+		ms(now), q.ID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE tasks SET schedule_time=?
+		WHERE queue_id=? AND state='pending' AND schedule_time > ? AND schedule_time <= ?
+		AND last_status IN (429, 503)`, ms(now), q.ID, ms(now), ms(until))
+	return err
 }

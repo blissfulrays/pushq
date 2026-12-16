@@ -33,6 +33,18 @@ public final class Queue {
     @JsonProperty("updated_at")
     private Instant updatedAt;
 
+    @JsonProperty("rate_limit_override")
+    private RateLimitOverride rateLimitOverride;
+
+    @JsonProperty("effective_rate_limits")
+    private RateLimits effectiveRateLimits;
+
+    @JsonProperty("cooldown_until")
+    private Instant cooldownUntil;
+
+    @JsonProperty("last_cooldown")
+    private Cooldown lastCooldown;
+
     public Queue() {
     }
 
@@ -73,8 +85,75 @@ public final class Queue {
         return updatedAt;
     }
 
+    /**
+     * The temporary rate in force (with {@code expiresAt} and {@code source}),
+     * or null when there is none.
+     */
+    public RateLimitOverride getRateLimitOverride() {
+        return rateLimitOverride;
+    }
+
+    /**
+     * The rate limits dispatching uses now: the rate limit override while it
+     * is active, otherwise {@link #getRateLimits()}.
+     */
+    public RateLimits getEffectiveRateLimits() {
+        return effectiveRateLimits;
+    }
+
+    /**
+     * While a 429/503 Retry-After cooldown runs, no new deliveries start
+     * before this time; null when there is none. {@link Pushq#resumeQueue}
+     * ends it early.
+     */
+    public Instant getCooldownUntil() {
+        return cooldownUntil;
+    }
+
+    /** The response that set the current or most recent cooldown; null if never. */
+    public Cooldown getLastCooldown() {
+        return lastCooldown;
+    }
+
     @Override
     public String toString() {
         return "Queue{name=" + name + ", state=" + state + "}";
+    }
+
+    /** The 429/503 response with Retry-After that set a queue's cooldown. */
+    public static final class Cooldown {
+
+        @JsonProperty("status")
+        private Integer status;
+
+        @JsonProperty("task_id")
+        private String taskId;
+
+        @JsonProperty("started_at")
+        private Instant startedAt;
+
+        @JsonProperty("until")
+        private Instant until;
+
+        public Cooldown() {
+        }
+
+        /** HTTP status of the response (429 or 503). */
+        public Integer getStatus() {
+            return status;
+        }
+
+        /** The task whose delivery got the response. */
+        public String getTaskId() {
+            return taskId;
+        }
+
+        public Instant getStartedAt() {
+            return startedAt;
+        }
+
+        public Instant getUntil() {
+            return until;
+        }
     }
 }

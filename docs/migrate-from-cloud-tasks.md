@@ -56,7 +56,9 @@ migration is mostly mechanical renaming. This guide maps every
 - **The both-limits quirk**: when `max_attempts` AND `max_retry_duration` are
   both set, the task retries until **both** are reached — exactly like GCP.
 - **2xx = success**; redirects are followed and don't count as attempts;
-  429/503 also honor `Retry-After` and briefly cool the queue down.
+  429/503 also honor `Retry-After` and briefly cool the queue down (30 s at
+  most by default; raise `retry.max_cooldown_seconds` for APIs that ask for
+  longer).
 - **At-least-once delivery**: make handlers idempotent. The signed
   `webhook-id` header (`queue/task_id`) is stable across retries — use it as
   an idempotency key.

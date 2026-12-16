@@ -38,6 +38,47 @@ await pq.purgeQueue("account-42");
 const stats = await pq.queueStats("account-42", { idPrefix: "follow_up_" });
 ```
 
+### Rate-limited downstream APIs
+
+When the API you call answers `429`/`503` with `Retry-After`, the queue stops
+new deliveries for a while (a cooldown) and retries the same task when it
+ends. Let long cooldowns through and keep them from using up attempts:
+
+```ts
+await pq.upsertQueue("instagram/1784/private_replies", {
+  rateLimits: { maxDispatchesPerHour: 500, minDispatchesPerHour: 50 },
+  retry: { maxCooldownSeconds: 3600, retryAfterCountsAsAttempt: false },
+  target: { baseUrl: "https://api.example.com" },
+});
+
+// Slow a queue down for 6 hours, then go back to its base rate…
+await pq.patchQueue("instagram/1784/private_replies", {
+  rateLimitOverride: { maxDispatchesPerHour: 250, expiresInSeconds: 21600 },
+});
+// …or clear the override now (null clears; leaving it out changes nothing).
+await pq.patchQueue("instagram/1784/private_replies", { rateLimitOverride: null });
+
+const q = await pq.getQueue("instagram/1784/private_replies");
+console.log(q.cooldownUntil, q.effectiveRateLimits?.maxDispatchesPerHour);
+await pq.resumeQueue("instagram/1784/private_replies"); // also ends a cooldown early
+```
+
+Your handler can also halve the rate itself by adding `Pushq-Rate-Factor: 0.5`
+to its 429/503 response.
+
+### Expiring tasks
+
+A task that hasn't started a delivery by its expiry is never delivered: it
+goes to the dead-letter queue (reason `expired`) or ends in state `expired`.
+
+```ts
+await pq.createTask("instagram/1784/private_replies", {
+  path: "/reply",
+  jsonBody: { commentId: "c1" },
+  expireAfterSeconds: 7 * 86400, // or expiresAt: new Date(...); createTasks items take the same fields
+});
+```
+
 ## Verify deliveries (Express / Hono / edge)
 
 pushq signs deliveries using the [Standard Webhooks](https://www.standardwebhooks.com)

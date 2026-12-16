@@ -95,9 +95,18 @@ public final class Pushq {
         return send("GET", queuePath(name), Queue.class);
     }
 
-    /** Update only the provided fields (can also set state). {@code PATCH /v1/queues/{name}}. */
+    /**
+     * Update only the provided fields (can also set state and set or clear a
+     * rate limit override). {@code PATCH /v1/queues/{name}}.
+     */
     public Queue patchQueue(String name, QueuePatch patch) {
-        return sendJson("PATCH", queuePath(name), patch == null ? new QueuePatch() : patch, Queue.class);
+        QueuePatch p = patch == null ? new QueuePatch() : patch;
+        ObjectNode body = (ObjectNode) Json.MAPPER.valueToTree(p);
+        if (p.isClearRateLimitOverride()) {
+            // The mapper omits nulls, so the clearing null is added explicitly.
+            body.putNull("rate_limit_override");
+        }
+        return sendJson("PATCH", queuePath(name), body, Queue.class);
     }
 
     /** List queues (admin). {@code GET /v1/queues}. */
