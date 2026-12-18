@@ -60,8 +60,9 @@ pub struct RateLimits {
 /// queues only; a task's retry override ignores them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Retry {
+    /// Total delivery attempts, including the first. `-1` means unlimited.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_attempts: Option<u32>,
+    pub max_attempts: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_retry_duration_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,7 +395,8 @@ pub struct QueueRateLimits {
 #[serde(default)]
 #[non_exhaustive]
 pub struct QueueRetry {
-    pub max_attempts: u32,
+    /// `-1` means unlimited.
+    pub max_attempts: i32,
     pub max_retry_duration_seconds: f64,
     pub min_backoff_seconds: f64,
     pub max_backoff_seconds: f64,
