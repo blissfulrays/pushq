@@ -34,7 +34,7 @@
 
 pushq turns "do this later" into an HTTP request that actually happens. You create a **queue** that points at your app and add **tasks** to it; pushq calls your endpoint for each task at the rate you allow, retries failures with backoff, and keeps the full history of every attempt. It follows Google Cloud Tasks' semantics, so it's also a drop-in way off GCP.
 
-<p align="center"><img src="images/demo.gif" alt="The pushq dashboard: a queue's live stats, its task list, and a task that failed with a 500 and succeeded on retry." width="900"></p>
+<p align="center"><img src="images/dashboard.png" alt="The pushq dashboard: queues grouped into folders, with task counts and running state for each queue." width="900"></p>
 
 ## Quickstart
 
@@ -88,6 +88,8 @@ The same flow in Python, Go, Java, .NET and curl is in the [quickstart](https://
 - **Batch enqueue:** up to 500 tasks per request.
 - **Dashboard:** queues by folder with live stats, task attempt history, pause, resume, purge and run-now.
 - **Runs anywhere:** one static binary with the dashboard built in. SQLite by default; Postgres for multi-replica high availability.
+
+<p align="center"><img src="images/demo.gif" alt="The pushq dashboard: a queue's live stats, its task list, and a task that failed with a 500 and succeeded on retry." width="900"></p>
 
 ## SDKs
 

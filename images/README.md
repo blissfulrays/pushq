@@ -13,6 +13,7 @@ renders identically everywhere and carries no font license.
 | `logo-512.png`, `logo-256.png`, `logo-128.png` | App/avatar icons; 128 px is NuGet's package icon size |
 | `logo-dark-512.png` | Dark-background avatar |
 | `social-preview.png` | GitHub social preview (1280×640, dark, from the "pushq hero images" Claude Design canvas): repo Settings → General → Social preview |
+| `dashboard.png` | README hero: the queues page in a browser frame (3200×2120, from the "pushq dashboard screenshot" Claude Design canvas) |
 
 Colors: ink `#18181b`, paper `#fafafa` (the dashboard's primary colors).
 
