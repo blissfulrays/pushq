@@ -34,6 +34,9 @@ pub enum Error {
     Decode(serde_json::Error),
     /// The call was rejected before anything was sent.
     InvalidArgument(String),
+    /// The fallback store failed (only passed to
+    /// [`Fallback::on_error`](crate::Fallback::on_error)).
+    Store(crate::store::StoreError),
 }
 
 impl Error {
@@ -64,6 +67,7 @@ impl fmt::Display for Error {
             Error::Http(e) => write!(f, "pushq: request failed: {e}"),
             Error::Decode(e) => write!(f, "pushq: unexpected response body: {e}"),
             Error::InvalidArgument(msg) => write!(f, "pushq: {msg}"),
+            Error::Store(e) => write!(f, "pushq: fallback store: {e}"),
         }
     }
 }
@@ -75,6 +79,7 @@ impl std::error::Error for Error {
             Error::Http(e) => Some(e),
             Error::Decode(e) => Some(e),
             Error::InvalidArgument(_) => None,
+            Error::Store(e) => Some(e),
         }
     }
 }
@@ -82,6 +87,12 @@ impl std::error::Error for Error {
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
         Error::Http(e)
+    }
+}
+
+impl From<crate::store::StoreError> for Error {
+    fn from(e: crate::store::StoreError) -> Self {
+        Error::Store(e)
     }
 }
 

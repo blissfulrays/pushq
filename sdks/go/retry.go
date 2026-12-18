@@ -72,33 +72,81 @@ const (
 // an earlier attempt failed in a way that may have reached the server (not
 // refused/DNS, not 429), so a 409/404 may be that attempt's doing.
 func (c *Client) call(ctx context.Context, class retryClass, method, path string, body any, out any) (mayHaveApplied bool, err error) {
+	r, err := c.callStats(ctx, class, method, path, body, out)
+	return r.mayHaveApplied, err
+}
+
+// callResult describes the attempts of one call.
+type callResult struct {
+	// mayHaveApplied: a retried attempt may have reached the server.
+	mayHaveApplied bool
+	// reached: any failed attempt, the last one included, may have reached
+	// the server.
+	reached bool
+	// attempts is the number of requests sent.
+	attempts int
+	// lastErr and lastRes are the last attempt's error and how it failed
+	// (the call itself may end with ctx.Err() while waiting to retry).
+	lastErr error
+	lastRes attemptResult
+}
+
+// callStats is call, also reporting how the attempts went.
+func (c *Client) callStats(ctx context.Context, class retryClass, method, path string, body any, out any) (r callResult, err error) {
 	var payload []byte
 	if body != nil {
 		if payload, err = json.Marshal(body); err != nil {
-			return false, err
+			return r, err
 		}
 	}
 	start := time.Now()
 	for n := 0; ; n++ {
 		res, err := c.attempt(ctx, method, path, payload, body != nil, out)
+		r.attempts++
 		if err == nil {
-			return mayHaveApplied, nil
+			return r, nil
 		}
+		r.lastErr, r.lastRes = err, res
+		reached := couldHaveReached(err, res)
+		r.reached = r.reached || reached
 		delay, ok := c.retryDelay(ctx, class, err, res, n, start)
 		if !ok {
-			return mayHaveApplied, err
+			return r, err
 		}
-		if !(res.transport && definitelyNotSent(err)) && !isStatus(err, http.StatusTooManyRequests) {
-			mayHaveApplied = true
-		}
+		r.mayHaveApplied = r.mayHaveApplied || reached
 		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return mayHaveApplied, ctx.Err()
+			return r, ctx.Err()
 		case <-t.C:
 		}
 	}
+}
+
+// couldHaveReached reports whether a failed attempt may have reached the
+// server: anything but a refused/unresolvable connection or a 429.
+func couldHaveReached(err error, res attemptResult) bool {
+	return !(res.transport && definitelyNotSent(err)) && !isStatus(err, http.StatusTooManyRequests)
+}
+
+// deferrable reports whether a call that ended with err failed because pushq
+// was unreachable or failing (transport error, 429, 500, 502, 503, 504), so
+// the fallback store may keep the task. Caller cancellation never is.
+func deferrable(err error, r callResult) bool {
+	if err == nil || errors.Is(err, context.Canceled) || r.lastErr == nil {
+		return false
+	}
+	var pe *Error
+	if asErr(r.lastErr, &pe) {
+		switch pe.Status {
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+			http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return r.lastRes.transport && retryableTransport(r.lastErr)
 }
 
 // attemptResult describes how an attempt failed.

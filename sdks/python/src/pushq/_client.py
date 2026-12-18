@@ -5,17 +5,33 @@ import asyncio
 import base64
 import dataclasses
 import enum
+import inspect
 import json
+import threading
 import time as _time
 import uuid
 from collections.abc import Mapping
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 import httpx
 
+from ._errors import PushqError, _error_for
+from ._fallback import (
+    EnqueueItemResult,
+    EnqueueResult,
+    FallbackConfig,
+    FlushReport,
+    _AsyncFlusher,
+    _Engine,
+    _item_results,
+    _now,
+    _Op,
+    _ThreadFlusher,
+    deferrable,
+)
 from ._models import (
     Attempt,
     BatchResult,
@@ -38,6 +54,7 @@ from ._retry import (
     UNSENT,
     Budget,
     RetryConfig,
+    Stats,
     not_sent,
     retry_after,
     retryable_exception,
@@ -70,31 +87,6 @@ def _seg(s: str) -> str:
     """Percent-encode one path segment. Queue names may contain '/' (folders,
     e.g. "user/instagram"), which must travel as %2F."""
     return quote(s, safe="")
-
-
-class PushqError(Exception):
-    """Raised for any non-2xx API response (RFC 9457 problem+json)."""
-
-    def __init__(self, status: int, code: str, detail: str):
-        super().__init__(f"pushq: {code} ({status}): {detail}")
-        self.status = status
-        self.code = code
-        self.detail = detail
-
-    def is_code(self, code: str) -> bool:
-        """True when the error's code is ``code`` (e.g. ``"already_exists"``)."""
-        return self.code == code
-
-
-def _error_for(resp: httpx.Response) -> PushqError:
-    code, detail = "internal", resp.text[:200]
-    try:
-        body = resp.json()
-        code = body.get("code", code)
-        detail = body.get("detail") or body.get("title") or detail
-    except Exception:
-        pass
-    return PushqError(resp.status_code, code, detail)
 
 
 def _raise_for(resp: httpx.Response) -> None:
@@ -300,6 +292,11 @@ def _batch_conflicts(results: List[BatchResult], tasks: List[Dict[str, Any]]) ->
     ]
 
 
+def _one(op: _Op) -> Generator[_Op, Any, Any]:
+    """A generator running one operation and returning its result."""
+    return (yield op)
+
+
 class _Common:
     """Construction and request plumbing shared by Pushq and AsyncPushq."""
 
@@ -313,8 +310,13 @@ class _Common:
         client: Any,
         retry: Optional[RetryConfig],
         factory: Any,
+        fallback: Optional[FallbackConfig] = None,
     ) -> None:
         self._retry = _check_retry(retry)
+        if fallback is not None and not isinstance(fallback, FallbackConfig):
+            raise TypeError("pushq: fallback must be a FallbackConfig or None")
+        self._fallback = fallback
+        self._engine: Optional[_Engine] = None
         auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._kw: Dict[str, Any] = {}
         self._prefix = ""
@@ -323,6 +325,7 @@ class _Common:
                 base_url=_base(base_url), headers=auth,
                 timeout=30.0 if timeout is UNSET else timeout,
             )
+            self._setup_engine()
             return
         # An injected client keeps its own settings, except for what was
         # passed here explicitly, which is applied to every request.
@@ -335,6 +338,14 @@ class _Common:
             self._kw["headers"] = auth
         if timeout is not UNSET:
             self._kw["timeout"] = timeout
+        self._setup_engine()
+
+    def _setup_engine(self) -> None:
+        # The base URL records are tied to: a record is only sent by a
+        # client talking to the same server.
+        self._base_url = self._prefix or str(self._http.base_url).rstrip("/") or DEFAULT_BASE_URL
+        if self._fallback is not None:
+            self._engine = _Engine(self._fallback, self._base_url)
 
     def _retrying(self, retry: bool) -> bool:
         return retry and self._retry is not None and self._retry.enabled
@@ -368,10 +379,24 @@ class Pushq(_Common):
         timeout: Union[float, None, _Unset] = UNSET,
         client: Optional[httpx.Client] = None,
         retry: Optional[RetryConfig] = DEFAULT_RETRY,
+        fallback: Optional[FallbackConfig] = None,
     ):
-        self._setup(base_url, api_key, timeout, client, retry, httpx.Client)
+        self._setup(base_url, api_key, timeout, client, retry, httpx.Client, fallback)
+        self._pass_lock = threading.Lock()
+        self._flusher: Optional[_ThreadFlusher] = None
+        if self._engine is not None:
+            if inspect.iscoroutinefunction(getattr(self._engine.store, "put", None)):
+                raise TypeError("pushq: Pushq needs a synchronous store; use AsyncPushq for an async one")
+            if self._fallback is not None and self._fallback.auto_flush:
+                self._flusher = _ThreadFlusher(self, self._fallback.poll_interval)
 
     def close(self) -> None:
+        """Stop the background flusher (an in-progress record finishes
+        first), then close the HTTP client."""
+        if self._engine is not None:
+            self._engine.closing = True
+        if self._flusher is not None:
+            self._flusher.stop()
         self._http.close()
 
     def __enter__(self) -> "Pushq":
@@ -382,7 +407,7 @@ class Pushq(_Common):
 
     def _send(
         self, method: str, path: str, *, json: Any = None, params: Any = None,
-        kind: str = SAFE, retry: bool = True,
+        kind: str = SAFE, retry: bool = True, stats: Optional[Stats] = None,
     ) -> Tuple[httpx.Response, bool]:
         """Send with retries. Returns the final response (maybe an error
         response) and whether an earlier attempt may have reached the server
@@ -392,14 +417,16 @@ class Pushq(_Common):
         budget = self._budget(retry)
         retries = 0
         reached = False  # an earlier, retried attempt may have reached pushq
+        stats = stats if stats is not None else Stats()
         while True:
+            stats.attempts += 1
             try:
                 resp = self._http.request(method, self._prefix + path, json=json, params=params, **self._kw)
             except httpx.TransportError as exc:
                 delay = budget.delay(retries, None) if retryable_exception(exc, kind) else None
                 if delay is None:
                     raise
-                reached = reached or not not_sent(exc)
+                reached = stats.reached = reached or not not_sent(exc)
                 retries += 1
                 _time.sleep(delay)
                 continue
@@ -408,7 +435,7 @@ class Pushq(_Common):
             delay = budget.delay(retries, retry_after(resp))
             if delay is None:
                 return resp, reached
-            reached = reached or resp.status_code != 429
+            reached = stats.reached = reached or resp.status_code != 429
             retries += 1
             _time.sleep(delay)
 
@@ -566,8 +593,12 @@ class Pushq(_Common):
         )
         if self._retrying(request_retry):
             _fill_task_ids([wire])
+        return self._create_task_wire(queue, wire, request_retry)
+
+    def _create_task_wire(self, queue: str, wire: Dict[str, Any], request_retry: bool,
+                          stats: Optional[Stats] = None) -> Task:
         resp, reached = self._send("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire,
-                                    retry=request_retry)
+                                    retry=request_retry, stats=stats)
         if reached and _is(resp, 409, "already_exists"):
             try:  # an earlier attempt created it
                 return self.get_task(queue, wire["task_id"])
@@ -589,8 +620,12 @@ class Pushq(_Common):
         wire = _batch_wire(tasks, create_queue)
         if self._retrying(request_retry):
             _fill_task_ids(wire["tasks"])
+        return self._create_tasks_wire(queue, wire, request_retry)
+
+    def _create_tasks_wire(self, queue: str, wire: Dict[str, Any], request_retry: bool,
+                           stats: Optional[Stats] = None) -> List[BatchResult]:
         resp, reached = self._send("POST", f"/v1/queues/{_seg(queue)}/tasks:batch", json=wire,
-                                    retry=request_retry)
+                                    retry=request_retry, stats=stats)
         results = [BatchResult.from_wire(r) for r in _decode(resp).get("results", [])]
         if reached:
             for r in _batch_conflicts(results, wire["tasks"]):
@@ -600,6 +635,151 @@ class Pushq(_Common):
                 except (PushqError, httpx.TransportError):
                     pass
         return results
+
+    # --- fallback store ---
+
+    def enqueue(
+        self,
+        queue: str,
+        *,
+        url: Optional[str] = None,
+        path: Optional[str] = None,
+        method: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        json_body: Any = None,
+        schedule_time: Optional[Union[datetime, str]] = None,
+        delay_seconds: Optional[float] = None,
+        dispatch_deadline_seconds: Optional[float] = None,
+        task_id: Optional[str] = None,
+        retry: Optional[Retry] = None,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        expires_at: Optional[Union[datetime, str]] = None,
+        expire_after_seconds: Optional[float] = None,
+        request_retry: bool = True,
+    ) -> EnqueueResult:
+        """Like ``create_task``, but when pushq is unreachable or failing
+        (connection error, timeout, 5xx, 429, after the client's retries)
+        and a fallback store is configured, the task is saved there and sent
+        later: the result's ``status`` is then ``"deferred"``. Any other
+        error raises, as does a failure to save (the original error, with
+        the store's error as its ``__context__``). The task always gets a
+        ``task_id`` (a UUIDv7 if none is given), so a replay can't enqueue
+        it twice. ``delay_seconds``/``expire_after_seconds`` are stored as
+        absolute times counted from the first attempt."""
+        wire = _task_create_wire(
+            task_id=task_id, url=url, path=path, method=method, headers=headers,
+            body=body, json_body=json_body, schedule_time=schedule_time,
+            delay_seconds=delay_seconds, dispatch_deadline_seconds=dispatch_deadline_seconds,
+            retry=retry, create_queue=create_queue,
+            expires_at=expires_at, expire_after_seconds=expire_after_seconds,
+        )
+        _fill_task_ids([wire])
+        first_attempt, stats = _now(), Stats()
+        try:
+            task = self._create_task_wire(queue, wire, request_retry, stats)
+        except (PushqError, httpx.TransportError) as exc:
+            if self._engine is None or not deferrable(exc):
+                raise
+            result: EnqueueResult = self._drive(self._engine.defer(queue, wire, first_attempt, exc, stats))
+            self._kick()
+            return result
+        return EnqueueResult(status="created", task_id=task.id or wire["task_id"], task=task)
+
+    def enqueue_tasks(
+        self,
+        queue: str,
+        tasks: Iterable[Dict[str, Any]],
+        *,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        request_retry: bool = True,
+    ) -> List[EnqueueItemResult]:
+        """``create_tasks`` with the fallback store. When the whole request
+        fails because pushq is unreachable or failing, every item is saved
+        as its own record (with the batch's ``create_queue``) and deferred
+        (or, if saving fails, nothing is saved and the error raises). Items
+        that fail with ``internal`` are saved and deferred too; other item
+        errors come back as ``status="error"``."""
+        wire = _batch_wire(tasks, create_queue)
+        _fill_task_ids(wire["tasks"])
+        first_attempt, stats = _now(), Stats()
+        try:
+            results = self._create_tasks_wire(queue, wire, request_retry, stats)
+        except (PushqError, httpx.TransportError) as exc:
+            if self._engine is None or not deferrable(exc):
+                raise
+            items: List[EnqueueItemResult] = self._drive(
+                self._engine.defer_batch(queue, wire, first_attempt, exc, stats))
+            self._kick()
+            return items
+        if self._engine is None:
+            return _item_results(wire, results)
+        done: List[EnqueueItemResult] = self._drive(
+            self._engine.batch_items(queue, wire, first_attempt, results, stats))
+        if any(i.status == "deferred" for i in done):
+            self._kick()
+        return done
+
+    def flush(self) -> FlushReport:
+        """Send what the fallback store holds: one pass (up to 500 records).
+        It stops early while pushq keeps failing. Safe to call while the
+        background flusher runs. Short-lived processes (scripts, jobs,
+        serverless functions) should call it before they exit."""
+        if self._engine is None:
+            return FlushReport()
+        with self._pass_lock:
+            report: FlushReport = self._drive(self._engine.flush(background=False))[0]
+            return report
+
+    def pending_count(self) -> int:
+        """How many records the fallback store holds (0 without one)."""
+        if self._engine is None:
+            return 0
+        return len(self._drive(_one(_Op("store", "list"))))
+
+    def _kick(self) -> None:
+        if self._flusher is not None:
+            self._flusher.kick()
+
+    def _background_pass(self) -> str:
+        assert self._engine is not None
+        try:
+            with self._pass_lock:
+                outcome: str = self._drive(self._engine.flush(background=True))[1]
+                return outcome
+        except Exception as e:  # never let the flusher thread die
+            self._drive(_one(self._engine.error(e)))
+            return "error"
+
+    def _drive(self, gen: Generator[_Op, Any, Any]) -> Any:
+        value: Any = None
+        error: Optional[Exception] = None
+        while True:
+            try:
+                op = gen.throw(error) if error is not None else gen.send(value)
+            except StopIteration as stop:
+                return stop.value
+            value, error = None, None
+            try:
+                value = self._run_op(op)
+            except Exception as e:
+                error = e
+
+    def _run_op(self, op: _Op) -> Any:
+        if op.kind == "store":
+            assert self._engine is not None
+            return getattr(self._engine.store, op.name)(*op.args)
+        if op.kind == "http":
+            resp, _ = self._send(op.name, op.args[0], json=op.json, params=op.params, retry=False)
+            return resp
+        if op.fn is not None:  # a callback: its errors are ignored
+            try:
+                r = op.fn(*op.args)
+                if inspect.iscoroutine(r):
+                    r.close()
+            except Exception:
+                pass
+        return None
 
     def get_task(self, queue: str, task_id: str, *, view: str = "basic") -> Task:
         w = self._req("GET", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}", params={"view": view})
@@ -651,13 +831,29 @@ class AsyncPushq(_Common):
         timeout: Union[float, None, _Unset] = UNSET,
         client: Optional[httpx.AsyncClient] = None,
         retry: Optional[RetryConfig] = DEFAULT_RETRY,
+        fallback: Optional[FallbackConfig] = None,
     ):
-        self._setup(base_url, api_key, timeout, client, retry, httpx.AsyncClient)
+        self._setup(base_url, api_key, timeout, client, retry, httpx.AsyncClient, fallback)
+        self._pass_lock: Optional[asyncio.Lock] = None
+        self._pass_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._store_async = False
+        self._flusher: Optional[_AsyncFlusher] = None
+        if self._engine is not None:
+            self._store_async = inspect.iscoroutinefunction(getattr(self._engine.store, "put", None))
+            if self._fallback is not None and self._fallback.auto_flush:
+                self._flusher = _AsyncFlusher(self, self._fallback.poll_interval)
 
     async def aclose(self) -> None:
+        """Stop the background flusher (an in-progress record finishes
+        first), then close the HTTP client."""
+        if self._engine is not None:
+            self._engine.closing = True
+        if self._flusher is not None:
+            await self._flusher.stop()
         await self._http.aclose()
 
     async def __aenter__(self) -> "AsyncPushq":
+        self._start_flusher()
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
@@ -665,20 +861,23 @@ class AsyncPushq(_Common):
 
     async def _send(
         self, method: str, path: str, *, json: Any = None, params: Any = None,
-        kind: str = SAFE, retry: bool = True,
+        kind: str = SAFE, retry: bool = True, stats: Optional[Stats] = None,
     ) -> Tuple[httpx.Response, bool]:
         """See ``Pushq._send``. Cancelling the task stops retrying at once."""
+        self._start_flusher()
         budget = self._budget(retry)
         retries = 0
         reached = False  # an earlier, retried attempt may have reached pushq
+        stats = stats if stats is not None else Stats()
         while True:
+            stats.attempts += 1
             try:
                 resp = await self._http.request(method, self._prefix + path, json=json, params=params, **self._kw)
             except httpx.TransportError as exc:
                 delay = budget.delay(retries, None) if retryable_exception(exc, kind) else None
                 if delay is None:
                     raise
-                reached = reached or not not_sent(exc)
+                reached = stats.reached = reached or not not_sent(exc)
                 retries += 1
                 await asyncio.sleep(delay)
                 continue
@@ -687,7 +886,7 @@ class AsyncPushq(_Common):
             delay = budget.delay(retries, retry_after(resp))
             if delay is None:
                 return resp, reached
-            reached = reached or resp.status_code != 429
+            reached = stats.reached = reached or resp.status_code != 429
             retries += 1
             await asyncio.sleep(delay)
 
@@ -816,8 +1015,12 @@ class AsyncPushq(_Common):
         )
         if self._retrying(request_retry):
             _fill_task_ids([wire])
+        return await self._create_task_wire(queue, wire, request_retry)
+
+    async def _create_task_wire(self, queue: str, wire: Dict[str, Any], request_retry: bool,
+                                stats: Optional[Stats] = None) -> Task:
         resp, reached = await self._send("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire,
-                                          retry=request_retry)
+                                          retry=request_retry, stats=stats)
         if reached and _is(resp, 409, "already_exists"):
             try:
                 return await self.get_task(queue, wire["task_id"])
@@ -837,8 +1040,12 @@ class AsyncPushq(_Common):
         wire = _batch_wire(tasks, create_queue)
         if self._retrying(request_retry):
             _fill_task_ids(wire["tasks"])
+        return await self._create_tasks_wire(queue, wire, request_retry)
+
+    async def _create_tasks_wire(self, queue: str, wire: Dict[str, Any], request_retry: bool,
+                                 stats: Optional[Stats] = None) -> List[BatchResult]:
         resp, reached = await self._send("POST", f"/v1/queues/{_seg(queue)}/tasks:batch", json=wire,
-                                          retry=request_retry)
+                                          retry=request_retry, stats=stats)
         results = [BatchResult.from_wire(r) for r in _decode(resp).get("results", [])]
         if reached:
             for r in _batch_conflicts(results, wire["tasks"]):
@@ -848,6 +1055,151 @@ class AsyncPushq(_Common):
                 except (PushqError, httpx.TransportError):
                     pass
         return results
+
+    # --- fallback store ---
+
+    async def enqueue(
+        self,
+        queue: str,
+        *,
+        url: Optional[str] = None,
+        path: Optional[str] = None,
+        method: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        json_body: Any = None,
+        schedule_time: Optional[Union[datetime, str]] = None,
+        delay_seconds: Optional[float] = None,
+        dispatch_deadline_seconds: Optional[float] = None,
+        task_id: Optional[str] = None,
+        retry: Optional[Retry] = None,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        expires_at: Optional[Union[datetime, str]] = None,
+        expire_after_seconds: Optional[float] = None,
+        request_retry: bool = True,
+    ) -> EnqueueResult:
+        """See ``Pushq.enqueue``. Cancelling the call cancels it; nothing is saved."""
+        wire = _task_create_wire(
+            task_id=task_id, url=url, path=path, method=method, headers=headers,
+            body=body, json_body=json_body, schedule_time=schedule_time,
+            delay_seconds=delay_seconds, dispatch_deadline_seconds=dispatch_deadline_seconds,
+            retry=retry, create_queue=create_queue,
+            expires_at=expires_at, expire_after_seconds=expire_after_seconds,
+        )
+        _fill_task_ids([wire])
+        first_attempt, stats = _now(), Stats()
+        try:
+            task = await self._create_task_wire(queue, wire, request_retry, stats)
+        except (PushqError, httpx.TransportError) as exc:
+            if self._engine is None or not deferrable(exc):
+                raise
+            result: EnqueueResult = await self._drive(
+                self._engine.defer(queue, wire, first_attempt, exc, stats))
+            self._kick()
+            return result
+        return EnqueueResult(status="created", task_id=task.id or wire["task_id"], task=task)
+
+    async def enqueue_tasks(
+        self,
+        queue: str,
+        tasks: Iterable[Dict[str, Any]],
+        *,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        request_retry: bool = True,
+    ) -> List[EnqueueItemResult]:
+        """See ``Pushq.enqueue_tasks``."""
+        wire = _batch_wire(tasks, create_queue)
+        _fill_task_ids(wire["tasks"])
+        first_attempt, stats = _now(), Stats()
+        try:
+            results = await self._create_tasks_wire(queue, wire, request_retry, stats)
+        except (PushqError, httpx.TransportError) as exc:
+            if self._engine is None or not deferrable(exc):
+                raise
+            items: List[EnqueueItemResult] = await self._drive(
+                self._engine.defer_batch(queue, wire, first_attempt, exc, stats))
+            self._kick()
+            return items
+        if self._engine is None:
+            return _item_results(wire, results)
+        done: List[EnqueueItemResult] = await self._drive(
+            self._engine.batch_items(queue, wire, first_attempt, results, stats))
+        if any(i.status == "deferred" for i in done):
+            self._kick()
+        return done
+
+    async def flush(self) -> FlushReport:
+        """See ``Pushq.flush``."""
+        if self._engine is None:
+            return FlushReport()
+        self._start_flusher()
+        async with self._lock():
+            report: FlushReport = (await self._drive(self._engine.flush(background=False)))[0]
+            return report
+
+    async def pending_count(self) -> int:
+        """How many records the fallback store holds (0 without one)."""
+        if self._engine is None:
+            return 0
+        self._start_flusher()
+        return len(await self._drive(_one(_Op("store", "list"))))
+
+    def _start_flusher(self) -> None:
+        if self._flusher is not None:
+            self._flusher.ensure_started()
+
+    def _kick(self) -> None:
+        if self._flusher is not None:
+            self._flusher.kick()
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._pass_lock is None or self._pass_lock_loop is not loop:
+            self._pass_lock, self._pass_lock_loop = asyncio.Lock(), loop
+        return self._pass_lock
+
+    async def _background_pass(self) -> str:
+        assert self._engine is not None
+        try:
+            async with self._lock():
+                outcome: str = (await self._drive(self._engine.flush(background=True)))[1]
+                return outcome
+        except Exception as e:  # never let the flusher task die
+            await self._drive(_one(self._engine.error(e)))
+            return "error"
+
+    async def _drive(self, gen: Generator[_Op, Any, Any]) -> Any:
+        value: Any = None
+        error: Optional[Exception] = None
+        while True:
+            try:
+                op = gen.throw(error) if error is not None else gen.send(value)
+            except StopIteration as stop:
+                return stop.value
+            value, error = None, None
+            try:
+                value = await self._run_op(op)
+            except Exception as e:
+                error = e
+
+    async def _run_op(self, op: _Op) -> Any:
+        if op.kind == "store":
+            assert self._engine is not None
+            fn = getattr(self._engine.store, op.name)
+            if self._store_async:
+                return await fn(*op.args)
+            return await asyncio.to_thread(fn, *op.args)
+        if op.kind == "http":
+            resp, _ = await self._send(op.name, op.args[0], json=op.json, params=op.params, retry=False)
+            return resp
+        if op.fn is not None:  # a callback: its errors are ignored
+            try:
+                r = op.fn(*op.args)
+                if inspect.isawaitable(r):
+                    await r
+            except Exception:
+                pass
+        return None
 
     async def get_task(self, queue: str, task_id: str, *, view: str = "basic") -> Task:
         w = await self._req("GET", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}", params={"view": view})

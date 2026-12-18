@@ -41,11 +41,19 @@ func asErr(err error, target **Error) bool {
 			*target = pe
 			return true
 		}
-		u, ok := err.(interface{ Unwrap() error })
-		if !ok {
+		switch u := err.(type) {
+		case interface{ Unwrap() error }:
+			err = u.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, e := range u.Unwrap() {
+				if asErr(e, target) {
+					return true
+				}
+			}
+			return false
+		default:
 			return false
 		}
-		err = u.Unwrap()
 	}
 	return false
 }
@@ -60,6 +68,7 @@ type Client struct {
 	http    *http.Client
 	timeout time.Duration
 	retry   RetryConfig
+	fb      *fallback
 }
 
 type Option func(*Client)
@@ -91,6 +100,7 @@ func New(baseURL, apiKey string, opts ...Option) *Client {
 	if c.http == nil {
 		c.http = &http.Client{Timeout: c.timeout}
 	}
+	c.startFallback()
 	return c
 }
 
@@ -261,17 +271,24 @@ func (c *Client) CreateTask(ctx context.Context, queue string, t TaskCreate) (*T
 		}
 		t.TaskID = id
 	}
+	task, _, err := c.createTask(ctx, queue, t)
+	return task, err
+}
+
+// createTask sends a validated TaskCreate (with retries and lost-response
+// recovery) and reports how the attempts went.
+func (c *Client) createTask(ctx context.Context, queue string, t TaskCreate) (*Task, callResult, error) {
 	var out Task
-	applied, err := c.call(ctx, retrySafe, "POST", "/v1/queues/"+esc(queue)+"/tasks", taskCreateWire(t), &out)
-	if applied && IsCode(err, "already_exists") {
+	r, err := c.callStats(ctx, retrySafe, "POST", "/v1/queues/"+esc(queue)+"/tasks", taskCreateWire(t), &out)
+	if r.mayHaveApplied && IsCode(err, "already_exists") {
 		if got, gerr := c.GetTask(ctx, queue, t.TaskID); gerr == nil {
-			return got, nil
+			return got, r, nil
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, r, err
 	}
-	return &out, nil
+	return &out, r, nil
 }
 
 // CreateTasksOption configures CreateTasks.
@@ -292,6 +309,13 @@ func WithCreateQueue(cfg QueueConfig) CreateTasksOption {
 // (the first occurrence of each id) were created by that attempt: they are
 // fetched and returned as created.
 func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCreate, opts ...CreateTasksOption) ([]BatchResult, error) {
+	res, _, err := c.createTasks(ctx, queue, tasks, false, opts...)
+	return res, err
+}
+
+// createTasks is CreateTasks; alwaysID generates missing task ids even with
+// retries disabled. The returned batch carries what was sent.
+func (c *Client) createTasks(ctx context.Context, queue string, tasks []TaskCreate, alwaysID bool, opts ...CreateTasksOption) ([]BatchResult, *sentBatch, error) {
 	var o createTasksOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -300,15 +324,15 @@ func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCrea
 	ids := make([]string, len(tasks))
 	for i, t := range tasks {
 		if t.CreateQueue != nil {
-			return nil, errors.New("pushq: use WithCreateQueue for CreateTasks, not TaskCreate.CreateQueue")
+			return nil, nil, errors.New("pushq: use WithCreateQueue for CreateTasks, not TaskCreate.CreateQueue")
 		}
 		if err := validateTaskCreate(t); err != nil {
-			return nil, fmt.Errorf("pushq: tasks[%d]: %s", i, strings.TrimPrefix(err.Error(), "pushq: "))
+			return nil, nil, fmt.Errorf("pushq: tasks[%d]: %s", i, strings.TrimPrefix(err.Error(), "pushq: "))
 		}
-		if t.TaskID == "" && c.retry.MaxElapsed > 0 {
+		if t.TaskID == "" && (c.retry.MaxElapsed > 0 || alwaysID) {
 			id, err := newUUIDv7()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			t.TaskID = id
 		}
@@ -318,18 +342,20 @@ func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCrea
 	body := map[string]any{"tasks": wire}
 	if o.createQueue != nil {
 		if err := patchOnly(*o.createQueue); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		body["create_queue"] = queueConfigWire(*o.createQueue, "")
 	}
+	sent := &sentBatch{ids: ids, wire: wire, createQueue: body["create_queue"]}
 	var out struct {
 		Results []BatchResult `json:"results"`
 	}
-	applied, err := c.call(ctx, retrySafe, "POST", "/v1/queues/"+esc(queue)+"/tasks:batch", body, &out)
+	r, err := c.callStats(ctx, retrySafe, "POST", "/v1/queues/"+esc(queue)+"/tasks:batch", body, &out)
+	sent.call = r
 	if err != nil {
-		return nil, err
+		return nil, sent, err
 	}
-	if applied {
+	if r.mayHaveApplied {
 		// Only the first occurrence of an id can have been created by an
 		// earlier attempt; later duplicates in the batch are real conflicts.
 		first := map[string]int{}
@@ -349,7 +375,16 @@ func (c *Client) CreateTasks(ctx context.Context, queue string, tasks []TaskCrea
 			}
 		}
 	}
-	return out.Results, nil
+	return out.Results, sent, nil
+}
+
+// sentBatch is what createTasks sent: each item's id and wire body, the
+// batch's create_queue config (nil if none) and how the call went.
+type sentBatch struct {
+	ids         []string
+	wire        []map[string]any
+	createQueue any
+	call        callResult
 }
 
 func (c *Client) GetTask(ctx context.Context, queue, id string) (*Task, error) {

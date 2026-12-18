@@ -3,32 +3,20 @@ import type {
   ListTasksParams, Page, Queue, QueueConfig, QueueCounts, QueuePatch, QueueStats, RequestOptions, Task,
   TaskCreate,
 } from "./types.js";
+import {
+  couldHaveReached, isDeferrable, isNotSent, markTransport, PushqError, RETRYABLE_STATUSES,
+} from "./errors.js";
+import {
+  Fallback, type EnqueueBatchResult, type EnqueueResult, type FallbackOptions, type FallbackRecordInfo,
+  type FlushReport,
+} from "./fallback.js";
 import { uuidv7 } from "./uuid.js";
 import {
   attemptFromWire, batchResultFromWire, queueConfigToWire, queueCountsFromWire, queueFromWire,
   statsFromWire, taskCreateToWire, taskFromWire,
 } from "./wire.js";
 
-/** Error thrown for any non-2xx API response (RFC 9457 problem+json). */
-export class PushqError extends Error {
-  readonly status: number;
-  /** Stable machine code: already_exists, not_found, failed_precondition, … */
-  readonly code: string;
-  readonly detail: string;
-
-  constructor(status: number, code: string, detail: string) {
-    super(`pushq: ${code} (${status}): ${detail}`);
-    this.name = "PushqError";
-    this.status = status;
-    this.code = code;
-    this.detail = detail;
-  }
-
-  /** Whether this error has the given machine code, e.g. `err.isCode("not_found")`. */
-  isCode(code: string): boolean {
-    return this.code === code;
-  }
-}
+export { PushqError };
 
 /** The hosted pushq API, used when no baseUrl is given. */
 export const DEFAULT_BASE_URL = "https://api.pushqueue.dev";
@@ -62,6 +50,11 @@ export interface PushqOptions {
    * `{ maxElapsedMs: 0 }`) turns them off.
    */
   retry?: ClientRetryOptions | false;
+  /**
+   * Opt-in fallback store: {@link Pushq.enqueue} saves a task there when
+   * pushq is unreachable or failing (after retries) and sends it later.
+   */
+  fallback?: FallbackOptions;
 }
 
 /**
@@ -77,14 +70,18 @@ interface CallOptions {
   /** false: a single attempt, whatever the client's retry option. */
   retry?: boolean;
   /** Set to true when an earlier failed attempt may have reached the server. */
-  tracker?: { maybeApplied: boolean };
+  tracker?: Tracker;
+}
+
+interface Tracker {
+  maybeApplied: boolean;
+  /** Attempts made so far. */
+  attempts?: number;
 }
 
 type Outcome =
   | { ok: true; data: any }
   | { ok: false; error: unknown; status?: number; retryAfterMs?: number; notSent?: boolean };
-
-const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EAI_NONAME", "EAI_NODATA"]);
 
 export class Pushq {
   private readonly base: string;
@@ -92,6 +89,7 @@ export class Pushq {
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly retry?: Required<ClientRetryOptions>;
+  private readonly fallback?: Fallback;
 
   constructor(opts: PushqOptions = {}) {
     this.base = (opts.baseUrl?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -106,6 +104,15 @@ export class Pushq {
         maxDelayMs: opts.retry?.maxDelayMs ?? 10_000,
       };
       if (r.maxElapsedMs > 0) this.retry = r;
+    }
+    if (opts.fallback) {
+      this.fallback = new Fallback(opts.fallback, {
+        base: this.base,
+        post: async (queue, body) => taskFromWire(await this.request("POST", `/v1/queues/${enc(queue)}/tasks`, body,
+          { retry: false })),
+        get: async (queue, id) => taskFromWire(await this.request("GET", `/v1/queues/${enc(queue)}/tasks/${enc(id)}`,
+          undefined, { retry: false })),
+      });
     }
   }
 
@@ -198,7 +205,12 @@ export class Pushq {
     const wire = taskCreateToWire(task);
     let policy: RetryPolicy = "full";
     if (this.retrying(opts.retry) && !wire.task_id) policy = assignId(wire) ? "full" : "notSent";
-    const tracker = { maybeApplied: false };
+    return this.postTask(queue, wire, opts, policy, { maybeApplied: false });
+  }
+
+  /** createTask with a wire request, including lost-response recovery. */
+  private async postTask(queue: string, wire: Record<string, unknown>, opts: CreateTaskOptions, policy: RetryPolicy,
+    tracker: Tracker): Promise<Task> {
     try {
       return taskFromWire(await this.request("POST", `/v1/queues/${enc(queue)}/tasks`, wire,
         { signal: opts.signal, retry: opts.retry, policy, tracker }));
@@ -225,7 +237,12 @@ export class Pushq {
     if (this.retrying(opts.retry)) {
       for (const it of items) if (!it.task_id && !assignId(it)) policy = "notSent";
     }
-    const tracker = { maybeApplied: false };
+    return this.postTasks(queue, items, opts, policy, { maybeApplied: false });
+  }
+
+  /** createTasks with wire items, including lost-response recovery. */
+  private async postTasks(queue: string, items: Record<string, unknown>[], opts: CreateTasksOptions,
+    policy: RetryPolicy, tracker: Tracker): Promise<BatchResult[]> {
     const w: any = await this.request("POST", `/v1/queues/${enc(queue)}/tasks:batch`, {
       tasks: items,
       ...(opts.createQueue ? { create_queue: queueConfigToWire(opts.createQueue) } : {}),
@@ -289,6 +306,129 @@ export class Pushq {
     return (w.attempts ?? []).map(attemptFromWire);
   }
 
+  // --- fallback store ---
+
+  /**
+   * Like {@link createTask}, but when pushq is unreachable or failing (a
+   * network error, timeout, 429, 500, 502, 503 or 504 after the client's
+   * retries) and a fallback store is configured, saves the task there and
+   * resolves `{ status: "deferred" }`; the flusher sends it later. Other
+   * errors reject, as on createTask. The task always gets a client-generated
+   * ID when it has none, so the later send can't create it twice.
+   */
+  async enqueue(queue: string, task: TaskCreate, opts: CreateTaskOptions = {}): Promise<EnqueueResult> {
+    const wire = taskCreateToWire(task);
+    if (!wire.task_id) wire.task_id = uuidv7(undefined, true);
+    const tracker: Tracker = { maybeApplied: false };
+    const firstAttemptAt = Date.now();
+    try {
+      const created = await this.postTask(queue, wire, opts, "full", tracker);
+      return { status: "created", taskId: created.id, task: created, error: null };
+    } catch (err) {
+      const fb = this.fallback;
+      if (!fb || opts.signal?.aborted || !isDeferrable(err)) throw err;
+      const mayHaveApplied = tracker.maybeApplied || couldHaveReached(err);
+      let saved;
+      try {
+        saved = await fb.save(queue, wire, firstAttemptAt, err, mayHaveApplied, tracker.attempts ?? 1);
+      } catch (storeErr) {
+        fb.error(storeErr);
+        throw attachStoreError(err, storeErr);
+      }
+      fb.deferred(saved.info, err);
+      return { status: "deferred", taskId: wire.task_id as string, task: null, error: err };
+    }
+  }
+
+  /**
+   * Like {@link createTasks}, with per-item results. When the whole request
+   * fails in a way {@link enqueue} defers, every item is saved as its own
+   * record (`deferred`); items pushq answers with an `internal` error are
+   * saved too. Other item errors come back as `error` (not saved).
+   */
+  async enqueueTasks(queue: string, tasks: TaskCreate[], opts: CreateTasksOptions = {}): Promise<EnqueueBatchResult[]> {
+    if (tasks.some((t) => t.createQueue !== undefined)) {
+      throw new Error("pushq: pass createQueue in enqueueTasks' options, not on a task");
+    }
+    const items = tasks.map(taskCreateToWire);
+    for (const it of items) if (!it.task_id) it.task_id = uuidv7(undefined, true);
+    const tracker: Tracker = { maybeApplied: false };
+    const firstAttemptAt = Date.now();
+    const fb = this.fallback;
+    const forStore = (i: number) => opts.createQueue
+      ? { ...items[i], create_queue: queueConfigToWire(opts.createQueue) }
+      : items[i];
+
+    let results: BatchResult[];
+    try {
+      results = await this.postTasks(queue, items, opts, "full", tracker);
+    } catch (err) {
+      if (!fb || opts.signal?.aborted || !isDeferrable(err)) throw err;
+      const mayHaveApplied = tracker.maybeApplied || couldHaveReached(err);
+      const saved: { key: string; info: FallbackRecordInfo }[] = [];
+      try {
+        for (let i = 0; i < items.length; i++) {
+          saved.push(await fb.save(queue, forStore(i), firstAttemptAt, err, mayHaveApplied, tracker.attempts ?? 1));
+        }
+      } catch (storeErr) {
+        // All or nothing: a rejection means nothing was deferred.
+        for (const s of saved) await fb.store.delete(s.key).catch(() => {});
+        fb.error(storeErr);
+        throw attachStoreError(err, storeErr);
+      }
+      for (const s of saved) fb.deferred(s.info, err);
+      return items.map((it, index) => ({
+        index, status: "deferred", taskId: it.task_id as string, task: null, error: err,
+      }));
+    }
+
+    const out: EnqueueBatchResult[] = [];
+    for (const r of results) {
+      const taskId = (items[r.index]?.task_id as string | undefined) ?? r.task?.id ?? "";
+      if (r.task) {
+        out.push({ index: r.index, status: "created", taskId: r.task.id, task: r.task, error: null });
+        continue;
+      }
+      const error = r.error ?? { code: "unknown", detail: "" };
+      if (fb && error.code === "internal") {
+        const itemErr = new PushqError(500, error.code, error.detail);
+        try {
+          const s = await fb.save(queue, forStore(r.index), firstAttemptAt, itemErr, true, tracker.attempts ?? 1);
+          fb.deferred(s.info, itemErr);
+          out.push({ index: r.index, status: "deferred", taskId, task: null, error: itemErr });
+          continue;
+        } catch (storeErr) {
+          fb.error(storeErr);
+        }
+      }
+      out.push({ index: r.index, status: "error", taskId, task: null, error });
+    }
+    return out;
+  }
+
+  /**
+   * One pass over the fallback store: sends saved tasks, drops expired or
+   * rejected ones. The background flusher does this on its own; call it in
+   * short-lived processes (scripts, serverless) before exiting.
+   */
+  async flush(): Promise<FlushReport> {
+    if (!this.fallback) return { delivered: 0, dropped: 0, remaining: 0, errors: 0 };
+    return this.fallback.flush();
+  }
+
+  /** How many records the fallback store holds (0 without one). */
+  async pendingCount(): Promise<number> {
+    return this.fallback ? (await this.fallback.store.list()).length : 0;
+  }
+
+  /**
+   * Stops the background flusher, waiting for a running pass to finish its
+   * current record. The client stays usable; `flush()` still works.
+   */
+  async close(): Promise<void> {
+    await this.fallback?.close();
+  }
+
   // --- plumbing ---
 
   private retrying(perCall: boolean | undefined): boolean {
@@ -324,6 +464,7 @@ export class Pushq {
     const start = Date.now();
     for (let n = 0; ; n++) {
       const r = await this.attempt(method, url, text, call.signal);
+      if (call.tracker) call.tracker.attempts = n + 1;
       if (r.ok) return r.data;
       if (!retry || !retryable(r, policy)) throw r.error;
       if (call.tracker && !r.notSent && r.status !== 429) call.tracker.maybeApplied = true;
@@ -360,6 +501,7 @@ export class Pushq {
       } catch (err) {
         if (signal?.aborted) throw abortReason(signal);
         if (err instanceof TypeError || ctrl.signal.aborted || (err as Error)?.name === "TimeoutError") {
+          markTransport(err);
           return { ok: false, error: err, notSent: isNotSent(err) };
         }
         throw err;
@@ -391,17 +533,19 @@ export class Pushq {
 function retryable(r: Extract<Outcome, { ok: false }>, policy: RetryPolicy): boolean {
   if (r.status === undefined) return policy === "full" || !!r.notSent; // transport failure
   if (r.status === 429) return true;
-  return policy === "full" && [500, 502, 503, 504].includes(r.status);
+  return policy === "full" && RETRYABLE_STATUSES.includes(r.status);
 }
 
-/** Connection refused or DNS failure: the request never reached the server. */
-function isNotSent(err: unknown, depth = 0): boolean {
-  if (!err || typeof err !== "object" || depth > 5) return false;
-  const e = err as { code?: unknown; errors?: unknown; cause?: unknown };
-  if (typeof e.code === "string" && NOT_SENT_CODES.has(e.code)) return true;
-  // Node's happy-eyeballs connect reports an AggregateError, one per address.
-  if (Array.isArray(e.errors) && e.errors.length) return e.errors.every((x) => isNotSent(x, depth + 1));
-  return isNotSent(e.cause, depth + 1);
+/** Attaches a store failure to the pushq error being rethrown (as `cause` when it has none). */
+function attachStoreError(err: unknown, storeErr: unknown): unknown {
+  if (err && typeof err === "object" && (err as { cause?: unknown }).cause === undefined) {
+    try {
+      Object.defineProperty(err, "cause", { value: storeErr, configurable: true, writable: true });
+    } catch {
+      // Frozen error: onError still reported the store failure.
+    }
+  }
+  return err;
 }
 
 function parseRetryAfter(v: string | null): number | undefined {

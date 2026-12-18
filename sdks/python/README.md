@@ -174,6 +174,164 @@ transports, proxies or connection pools. `base_url`, `api_key` and `timeout`
 given to `Pushq` are still applied to every request; whatever you leave out
 comes from the client.
 
+## Fallback store
+
+Retries cover short blips. If pushq can be down for longer than that and
+you'd rather not fail the request that's enqueuing, turn on a fallback
+store: when a task can't be created because pushq is unreachable or failing,
+`enqueue` saves it and the client sends it later.
+
+```python
+from pushq import DirectoryStore, FallbackConfig, Pushq
+
+pq = Pushq(api_key="pq_...", fallback=FallbackConfig(store=DirectoryStore("/var/lib/myapp/pushq")))
+
+res = pq.enqueue("account-42", path="/hooks/send-message", json_body={"user_id": 1})
+if res.status == "deferred":      # saved; it'll be sent when pushq is back
+    log.warning("pushq unavailable, deferred task %s: %s", res.task_id, res.error)
+else:                              # "created"
+    print(res.task.id)
+```
+
+`enqueue` takes the same arguments as `create_task` and first tries exactly
+like it, retries included. It saves the task only when the last error is a
+connection error, a timeout, `500`, `502`, `503`, `504` or `429`. Any other
+error (`400`, `401`, `404`, a `409` on the first attempt, `ValueError` for bad
+arguments) is raised as usual, and so is cancellation. If the store can't
+save the task (it's full, or the disk or bucket fails), the original pushq
+error is raised (the store's error is its `__context__` and goes to
+`on_error`). `create_task` itself never uses the store.
+
+Every deferred task has a `task_id` (a UUIDv7 if you didn't give one, even
+with `retry=None`), so sending it again can't enqueue it twice: if an attempt
+reached pushq but its response was lost, the flusher finds the task instead
+of creating another. `delay_seconds` and `expire_after_seconds` are saved as
+absolute `schedule_time`/`expires_at`, counted from the first attempt.
+
+`enqueue_tasks(queue, tasks, create_queue=...)` does the same for a batch.
+When the whole request fails, every item is saved (with the batch's
+`create_queue`) and comes back with `status="deferred"`; if saving fails
+partway, nothing is kept and the error is raised. Items that fail on their
+own with `internal` are deferred too; other item errors come back as
+`status="error"` with `error` set.
+
+### Sending deferred tasks
+
+A background flusher (a daemon thread for `Pushq`; an asyncio task for
+`AsyncPushq`, started on its first call inside an event loop) sends what the
+store holds: when the client starts, about a second after a task is
+deferred (then backing off 1s, 2s, 4s… up to `poll_interval` while pushq
+keeps failing), and every `poll_interval` (60s) while idle. It never keeps
+the process alive. `close()`/`aclose()` stops it once the record it's
+sending is done; `flush()` and `pending_count()` keep working until the
+HTTP client is closed, so call them before `close()`.
+
+Short-lived processes (scripts, cron jobs, serverless functions) should
+call `pq.flush()` before they exit; it returns a `FlushReport` with
+`delivered`, `dropped`, `remaining` and `errors`. `FallbackConfig(...,
+auto_flush=False)` turns the background flusher off.
+
+Each pass sends records one at a time, one attempt each, and stops at the
+first failure that means pushq is still down. A `401`/`403` keeps the record
+and reports to `on_error` (fix the API key; nothing is lost). A record pushq
+rejects (`400`, `404`, `413`, …) is dropped, as is one that has expired or is
+older than `max_age`.
+
+```python
+from pushq import FallbackConfig
+
+FallbackConfig(
+    store=store,
+    max_age=24 * 3600,          # drop records older than this (seconds)
+    poll_interval=60,           # 0: only at startup, after a deferral and on flush()
+    dedup_check_after=50 * 60,  # see below
+    auto_flush=True,
+    on_deferred=lambda info, err: ...,             # info: queue, task_id, saved_at, attempts, key
+    on_delivered=lambda info, task, already_existed: ...,
+    on_dropped=lambda info, reason, err: ...,      # "expired", "max_age" or "rejected: <code>"
+    on_error=lambda err: ...,                      # store and flusher errors
+)
+```
+
+Exceptions raised by callbacks are ignored. On `AsyncPushq` they may be `async`.
+A record whose first attempts may have reached pushq is looked up (`GET`)
+before being sent again once it's older than `dedup_check_after`, so a
+task that was in fact created isn't created a second time after pushq's
+dedup window.
+
+### Retention
+
+Records stay until they're delivered, rejected, expire (their `expires_at`
+passes) or reach `max_age` (24 hours by default), then they're deleted and
+`on_dropped` is called. `DirectoryStore` also caps the store at 10,000
+records and 100 MiB (`max_records`, `max_bytes`); past that, `enqueue`
+raises.
+
+### Stores
+
+`DirectoryStore(path)` keeps one JSON file per task in a local directory
+(created with mode `0700`, files `0600`, written atomically). Use it on
+servers and VMs with a persistent disk. Don't use it where the disk goes
+away with the process (serverless functions, ephemeral containers): use
+`S3Store` or your own store there.
+
+`S3Store` keeps them in an S3 bucket:
+
+```bash
+pip install "pushq[s3]"
+```
+
+```python
+import boto3
+from pushq import FallbackConfig, Pushq
+from pushq.s3 import S3Store
+
+store = S3Store("my-bucket", prefix="pushq/", client=boto3.client("s3"), sse="aws:kms")
+pq = Pushq(api_key="pq_...", fallback=FallbackConfig(store=store))
+```
+
+Without `client`, one is built from the standard AWS credential and region
+chain. `sse` is `"AES256"` or `"aws:kms"` (with an optional `kms_key_id`);
+`max_records` limits the number of records. Records go to
+`<prefix>pending/<key>.json` and claims to `<prefix>locks/<key>.lock`,
+using S3 conditional writes. The IAM policy needs:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow",
+     "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+     "Resource": "arn:aws:s3:::my-bucket/pushq/*"},
+    {"Effect": "Allow",
+     "Action": "s3:ListBucket",
+     "Resource": "arn:aws:s3:::my-bucket",
+     "Condition": {"StringLike": {"s3:prefix": "pushq/*"}}}
+  ]
+}
+```
+
+Your own store implements `put`, `get`, `list`, `delete`, `try_claim` and
+`release` on bytes (see `pushq.Store`); `AsyncPushq` also accepts one with
+`async` methods (`pushq.AsyncStore`) and runs a synchronous store in a
+worker thread. `put` raises `pushq.StoreFull` when the store is full.
+
+### Sharing a store
+
+Any number of processes can share one store (a directory on one machine, or
+a bucket and prefix), including pushq clients in other languages: the record
+format is the same in every SDK. Each record is claimed before it's sent, so
+only one client sends it at a time, and task ids keep a task from being
+created twice even if two clients race. A client only sends records saved by
+a client with the same base URL.
+
+### Security
+
+Records contain the whole task (headers and body) and any `create_queue`
+config, including a target's signing secret. They never contain your API
+key. Keep the directory private (`DirectoryStore` creates it `0700`) and
+turn on server-side encryption (`sse`) and tight IAM for `S3Store`.
+
 ## Verify deliveries (FastAPI)
 
 pushq signs deliveries using the [Standard Webhooks](https://www.standardwebhooks.com)

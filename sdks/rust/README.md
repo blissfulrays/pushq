@@ -194,6 +194,146 @@ let pq = Client::builder()
     .build()?;
 ```
 
+## Fallback store
+
+If enqueueing must not fail when pushq is down (a signup flow that
+shouldn't error because a welcome email can't be queued), turn on the
+fallback store. `enqueue` works like `create_task`, but when pushq is
+unreachable or failing *after the client's retries* (connection errors,
+timeouts, 500, 502, 503, 504, 429), the task is saved locally and sent
+later instead of returning the error:
+
+```rust
+use std::time::Duration;
+use pushq::{Client, DirectoryStore, Fallback, TaskCreate};
+
+let pq = Client::builder()
+    .api_key("pq_...")
+    .fallback(
+        Fallback::new(DirectoryStore::new("/var/lib/myapp/pushq")?)
+            .on_dropped(|info, reason, _| eprintln!("gave up on {}: {reason}", info.task_id)),
+    )
+    .build()?;
+
+let res = pq.enqueue("emails", &TaskCreate::to_path("/hooks/welcome")).await?;
+if res.is_deferred() {
+    // Saved; it'll be sent when pushq is back. res.task_id() is its ID.
+}
+```
+
+- Only outages are saved. 400, 401, 403, 404, `already_exists` and invalid
+  arguments are returned as errors, as with `create_task`. Cancelling the
+  call (dropping its future) saves nothing.
+- Every task gets a `task_id` (a generated UUIDv7 if you don't set one, even
+  with retries off), so a task whose first attempt did reach pushq is never
+  created twice. `delay_seconds` and `expire_after_seconds` are turned into
+  absolute times from the first attempt, so a late send keeps your timing.
+- If saving fails (disk full, store limits hit), you get the original pushq
+  error and the store error goes to `on_error`.
+- `enqueue_tasks` / `enqueue_tasks_with_queue` do the same for batches:
+  each item comes back `Created`, `Deferred` or `Failed`. A whole-request
+  outage saves every item (all or nothing); items that fail with `internal`
+  are saved too.
+- Use `create_task` where you'd rather handle the error yourself.
+
+### Sending saved tasks
+
+Built inside a Tokio runtime, the client sends saved tasks in the
+background: at startup, about a second after a deferral (backing off while
+pushq stays down), and every `poll_interval` (60 s). Without a runtime at
+build time, or with `.auto_flush(false)`, nothing runs in the background.
+The background task never keeps your process alive, so **short-lived
+processes (scripts, CLIs, serverless functions) should call `flush()` before
+exiting**:
+
+```rust
+let report = pq.flush().await;       // one pass: delivered, dropped, remaining, errors
+let waiting = pq.pending_count().await?;
+pq.shutdown().await;                 // stop the background flusher (flush() still works)
+```
+
+A pass stops early while pushq is still unreachable. A 401/403 keeps the
+records and reports `on_error` (a configuration problem, never dropped);
+other 4xx responses drop the record with reason `rejected: <code>`.
+
+### Retention
+
+Records are kept for `max_age` (default 24 hours) and then dropped with
+reason `max_age`; a task whose `expires_at` has passed is dropped with
+reason `expired`. Both call `on_dropped`. A record whose first attempt may
+have reached pushq and that is older than `dedup_check_after` (50 minutes)
+is looked up before it's sent again.
+
+### Stores
+
+**`DirectoryStore`** keeps records as files in a directory (created with
+mode 0700, files 0600, atomic writes). Default limits: 10,000 records and
+100 MiB (`.max_records(n)`, `.max_bytes(n)`). Use it on servers with a
+persistent disk. Not for serverless functions or containers whose disk
+goes away: use S3 or your own store.
+
+**`S3Store`** (feature `s3`) keeps them in a bucket:
+
+```toml
+pushq = { version = "1", features = ["s3"] }
+```
+
+```rust
+use pushq::s3::{S3Store, Sse};
+
+// Standard AWS credential and region chain:
+let store = S3Store::from_env("my-bucket").await;
+// Or your own client (pushq::s3::aws_sdk_s3 is the matching SDK version):
+let store = S3Store::new(aws_sdk_s3::Client::new(&aws_config), "my-bucket")
+    .prefix("pushq/")       // the default
+    .sse(Sse::Aes256)       // or Sse::Kms { key_id: Some(...) }
+    .max_records(50_000);   // unlimited by default
+```
+
+Records live at `<prefix>pending/<key>.json`, locks at
+`<prefix>locks/<key>.lock` (taken with S3 conditional writes). The
+credentials need:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::my-bucket/pushq/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::my-bucket",
+      "Condition": { "StringLike": { "s3:prefix": "pushq/*" } }
+    }
+  ]
+}
+```
+
+The `s3` feature builds on the crate's minimum Rust version (1.88); Cargo
+picks `aws-sdk-s3`/`aws-config` releases that support your toolchain.
+
+**Your own store**: implement the `Store` trait (put, get, list, delete,
+try_claim, release over opaque bytes).
+
+### Sharing a store
+
+Several processes can share one store, and so can pushq SDKs in other
+languages: the record format and keys are the same everywhere, and a lease
+lock per record keeps two clients from sending it at the same time (pushq's
+task ID check covers the rest). A client only sends records saved for its
+own base URL.
+
+### Security
+
+Records contain the task (URL, headers, body) and any `create_queue`
+config, including signing secrets. API keys are never stored. Keep the
+directory private (it's created 0700) and use server-side encryption on
+S3.
+
 ## Verify deliveries
 
 `verify_signature` takes the raw body and any header collection: an
@@ -232,4 +372,8 @@ match pq.create_task("q", &task).await {
 ```bash
 cargo test                                   # unit + wire-format tests
 PUSHQ_BIN=/path/to/pushq cargo test          # plus end-to-end tests against a real server
+
+# The S3 store's tests, against a local S3 emulator (moto):
+moto_server -p 5000 &
+PUSHQ_BIN=/path/to/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 cargo test --all-features
 ```

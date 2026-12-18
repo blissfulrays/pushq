@@ -138,6 +138,117 @@ There is no per-call switch: use a second client built `WithoutRetry()` for
 calls that must not be retried. `WithTimeout` sets the default HTTP client's
 timeout; with `WithHTTPClient`, that client's own `Timeout` applies instead.
 
+## Fallback store
+
+Retries cover blips. For longer outages you can have the client keep tasks
+it couldn't create and send them once pushq is reachable again, instead of
+returning an error. It is off by default.
+
+```go
+st, err := pushq.NewDirectoryStore("/var/lib/myapp/pushq-fallback", pushq.DirectoryStoreOptions{})
+if err != nil { /* … */ }
+pq := pushq.New(url, key, pushq.WithFallback(pushq.FallbackConfig{
+    Store:      st,
+    OnDeferred: func(info pushq.FallbackInfo, err error) { log.Printf("pushq down, saved %s: %v", info.TaskID, err) },
+    OnDropped:  func(info pushq.FallbackInfo, reason string, err error) { log.Printf("dropped %s: %s", info.TaskID, reason) },
+}))
+defer pq.Close() // stops the background flusher
+
+res, err := pq.Enqueue(ctx, "emails", pushq.TaskCreate{Path: "/send", JSONBody: msg})
+switch {
+case err != nil:                              // rejected (4xx, validation), cancelled, or the store failed too
+case res.Status == pushq.EnqueueDeferred:     // saved; res.TaskID will be created later
+case res.Status == pushq.EnqueueCreated:      // res.Task
+}
+```
+
+- **`Enqueue` vs `CreateTask`.** Only `Enqueue` and `EnqueueTasks` use the
+  store; `CreateTask` always returns errors. A task is saved only when pushq
+  is unreachable or failing after the client's retries: a transport error or
+  timeout, `429`, `500`, `502`, `503` or `504`. Other `4xx`, validation
+  errors and a cancelled `ctx` are returned as usual. A task without a
+  `TaskID` always gets a generated UUIDv7 (even with `WithoutRetry()`), so a
+  replay can't create it twice. `EnqueueTasks` saves every task when the
+  whole batch fails that way, and items that fail with code `internal`;
+  other item errors come back as `EnqueueFailed`. If the store can't save a
+  task (full, I/O error), `Enqueue` returns a `*pushq.FallbackError` that
+  unwraps to the pushq error and the store's error, and nothing was saved.
+- **Sending later.** A background goroutine sends saved tasks at startup,
+  about a second after a deferral (backing off up to `PollInterval` while
+  pushq stays down) and every `PollInterval` (default 60s; negative turns
+  polling off). Each record gets one attempt per pass; the pass stops at the
+  first sign pushq is still down, or on `401`/`403` (records are kept, and
+  `OnError` is called). `DisableAutoFlush: true` turns the goroutine off.
+  `pq.Flush(ctx)` runs a pass now and returns a `FlushReport`;
+  `pq.PendingCount(ctx)` counts saved tasks.
+- **Short-lived processes** (CLIs, jobs, serverless) should call
+  `pq.Flush(ctx)` before exiting; nothing runs after the process ends. On
+  serverless, a local directory doesn't outlive the instance: use the S3
+  store or your own.
+- **Retention.** Records older than `MaxAge` (default 24h) are dropped
+  (`OnDropped` reason `max_age`), as are tasks whose `ExpiresAt` has passed
+  (`expired`) and tasks pushq rejects when they're finally sent
+  (`rejected: <code>`, e.g. `rejected: invalid_argument`). A `DelaySeconds`
+  or `ExpireAfterSeconds` is saved as an absolute time from the first
+  attempt, so a late send keeps your schedule.
+- **Duplicates.** If a create may have reached pushq before failing, the
+  record is marked; once it is older than `DedupCheckAfter` (default 50m)
+  the task is looked up before being resent. A resend that gets
+  `already_exists` counts as delivered (`OnDelivered(…, alreadyExisted:
+  true)`).
+- **Sharing a store.** Several clients and processes (in any pushq SDK —
+  the record format is the same) can share one store: each record is claimed
+  before it is sent, and records saved for another server URL are skipped.
+- **Security.** Records hold the full task (headers, body) and any
+  `CreateQueue` config, including a signing secret; never the API key.
+  `DirectoryStore` creates its directory `0700` and files `0600`; use SSE on
+  S3.
+
+### Stores
+
+`DirectoryStore` keeps one JSON file per record, written atomically, with
+limits (`MaxRecords` default 10000, `MaxBytes` default 100 MiB; beyond them
+`Enqueue` fails with an error for which `pushq.IsStoreFull` is true).
+
+The S3 store is a separate module, so the client itself stays stdlib-only:
+
+```bash
+go get github.com/blissfulrays/pushq/sdks/go/s3store
+```
+
+```go
+import "github.com/blissfulrays/pushq/sdks/go/s3store"
+
+cfg, _ := config.LoadDefaultConfig(ctx)
+st, err := s3store.New(ctx, "my-bucket", s3store.Options{
+    Client: s3.NewFromConfig(cfg), // nil: built from the default AWS chain
+    Prefix: "pushq/",              // default
+    SSE:    "aws:kms", KMSKeyID: "alias/pushq", // or "AES256"
+    // MaxRecords: 10000,          // default unlimited
+})
+pq := pushq.New(url, key, pushq.WithFallback(pushq.FallbackConfig{Store: st}))
+```
+
+Records go to `<prefix>pending/<key>.json` and claims to
+`<prefix>locks/<key>.lock`, using S3 conditional writes; on an
+S3-compatible backend without them, duplicates are still prevented by the
+task id. The IAM policy it needs:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+     "Resource": "arn:aws:s3:::my-bucket/pushq/*"},
+    {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::my-bucket",
+     "Condition": {"StringLike": {"s3:prefix": "pushq/*"}}}
+  ]
+}
+```
+
+Your own store implements `pushq.Store` (six methods on keys and bytes:
+`Put`, `Get`, `List`, `Delete`, `TryClaim`, `Release`).
+
 ## Verify deliveries
 
 ```go

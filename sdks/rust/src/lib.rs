@@ -46,6 +46,14 @@
 //! retry never enqueues a task twice. See [`RetryConfig`] to tune or turn
 //! this off. Dropping a call's future stops its retries.
 //!
+//! ## Fallback store
+//!
+//! With [`ClientBuilder::fallback`], [`Client::enqueue`] saves a task it
+//! can't create because pushq is unreachable or failing (after retries) to
+//! a [`Store`] — a local [`DirectoryStore`], [`s3::S3Store`] (feature
+//! `s3`), or your own — and sends it later in the background or on
+//! [`Client::flush`]. See [`Fallback`].
+//!
 //! ## TLS
 //!
 //! The default `rustls` feature uses rustls. Turn off default features and
@@ -56,13 +64,22 @@
 
 mod client;
 mod error;
+pub mod fallback;
 mod retry;
+#[cfg(feature = "s3")]
+#[cfg_attr(docsrs, doc(cfg(feature = "s3")))]
+pub mod s3;
+pub mod store;
 pub mod types;
 pub mod webhooks;
 
 pub use client::{Client, ClientBuilder, DEFAULT_BASE_URL};
 pub use error::{ApiError, Error, Result};
+pub use fallback::{
+    BatchEnqueueResult, EnqueueResult, EnqueueStatus, Fallback, FlushReport, RecordInfo,
+};
 pub use retry::RetryConfig;
+pub use store::{DirectoryStore, Store, StoreError, StoreFuture};
 pub use types::*;
 pub use webhooks::{
     DEFAULT_TOLERANCE, Headers, VerificationError, sign, verify_signature,
