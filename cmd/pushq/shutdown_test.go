@@ -18,7 +18,7 @@ import (
 // have drained. A rolling deploy keeps routing requests to the old instance
 // until its process exits, so closing the listener first meant 502s.
 func TestShutdownKeepsServingWhileDraining(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
+	isolateTempDir(t)
 
 	// A receiver that holds the delivery open until released.
 	release := make(chan struct{})

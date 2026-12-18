@@ -24,7 +24,7 @@ func TestDialAddr(t *testing.T) {
 }
 
 func TestResolveListenOrder(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
+	isolateTempDir(t)
 	t.Setenv("PUSHQ_LISTEN", "")
 	if got := resolveListen(""); got != ":8080" {
 		t.Errorf("default = %q", got)
@@ -59,5 +59,15 @@ func TestCheckHealth(t *testing.T) {
 	ok.Close()
 	if err := checkHealth(ctx, ok.URL+"/healthz", time.Second); err == nil {
 		t.Fatal("closed server counted as healthy")
+	}
+}
+
+// isolateTempDir points os.TempDir (TMPDIR on Unix, TMP/TEMP on Windows) at a
+// fresh directory, so tests never see an address file a real server wrote.
+func isolateTempDir(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(k, dir)
 	}
 }
