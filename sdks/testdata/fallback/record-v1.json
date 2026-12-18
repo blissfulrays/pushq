@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "base_url": "https://api.pushqueue.dev",
+  "queue": "emails/welcome",
+  "task_id": "019b3a1e-6c2f-7d4a-9b1e-2f6a8c0d4e51",
+  "request": {
+    "task_id": "019b3a1e-6c2f-7d4a-9b1e-2f6a8c0d4e51",
+    "path": "/hooks/send-welcome",
+    "method": "POST",
+    "headers": {
+      "X-Source": "signup"
+    },
+    "json_body": {
+      "user_id": 42,
+      "plan": "pro"
+    },
+    "schedule_time": "2026-12-18T15:00:00Z",
+    "expires_at": "2026-12-19T15:00:00Z",
+    "retry": {
+      "max_attempts": -1
+    },
+    "create_queue": {
+      "rate_limits": {
+        "max_dispatches_per_second": 10
+      },
+      "target": {
+        "base_url": "https://app.example.com"
+      }
+    }
+  },
+  "saved_at": "2026-12-18T14:00:00Z",
+  "may_have_applied": true,
+  "attempts": 4,
+  "last_error": "502 Bad Gateway"
+}
