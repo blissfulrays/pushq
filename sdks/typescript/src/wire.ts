@@ -1,7 +1,7 @@
 // Conversion between the snake_case wire format and the camelCase SDK types.
 import type {
   ActiveRateLimitOverride, Attempt, BatchResult, Cooldown, EffectiveRateLimits, Queue,
-  QueueConfig, QueuePatch, QueueStats, RateLimitOverride, RetryConfig, Task, TaskCreate,
+  QueueConfig, QueueCounts, QueuePatch, QueueStats, RateLimitOverride, RetryConfig, Task, TaskCreate,
 } from "./types.js";
 
 const toB64 = (data: Uint8Array): string => {
@@ -160,6 +160,7 @@ export function queueFromWire(w: any): Queue {
     purgedAt: date(w.purged_at),
     createdAt: new Date(w.created_at),
     updatedAt: new Date(w.updated_at),
+    taskCount: w.task_count ?? undefined,
     rateLimitOverride: overrideFromWire(w.rate_limit_override),
     effectiveRateLimits: effectiveFromWire(w.effective_rate_limits),
     cooldownUntil: date(w.cooldown_until),
@@ -189,9 +190,10 @@ export function statsFromWire(w: any): QueueStats {
 }
 
 export function taskCreateToWire(t: TaskCreate): Record<string, unknown> {
-  if (t.body !== undefined && t.jsonBody !== undefined) {
-    throw new Error("pushq: provide body or jsonBody, not both");
-  }
+  exclusive(t.body, t.jsonBody, "body or jsonBody");
+  exclusive(t.url, t.path, "url or path");
+  exclusive(t.scheduleTime, t.delaySeconds, "scheduleTime or delaySeconds");
+  exclusive(t.expiresAt, t.expireAfterSeconds, "expiresAt or expireAfterSeconds");
   let bodyBase64: string | undefined;
   if (typeof t.body === "string") {
     bodyBase64 = toB64(new TextEncoder().encode(t.body));
@@ -217,6 +219,10 @@ export function taskCreateToWire(t: TaskCreate): Record<string, unknown> {
   }) ?? {};
 }
 
+function exclusive(a: unknown, b: unknown, what: string): void {
+  if (a !== undefined && b !== undefined) throw new Error(`pushq: provide ${what}, not both`);
+}
+
 export function taskFromWire(w: any): Task {
   return {
     id: w.id,
@@ -240,6 +246,10 @@ export function taskFromWire(w: any): Task {
     expiresAt: date(w.expires_at),
     retryAfterRetries: w.retry_after_retries ?? 0,
   };
+}
+
+export function queueCountsFromWire(w: any): QueueCounts {
+  return { total: w.total, running: w.running, paused: w.paused, disabled: w.disabled };
 }
 
 export function attemptFromWire(w: any): Attempt {

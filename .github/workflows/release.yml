@@ -462,7 +462,11 @@ jobs:
         if: env.NUGET_USER != ''
         env:
           V: ${{ needs.version.outputs.version }}
-        run: cd sdks/dotnet && dotnet pack src/Pushq -c Release -p:Version="$V" -o out
+        # Pushq.S3 (the fallback store on S3) depends on Pushq at the same version.
+        run: |
+          cd sdks/dotnet
+          dotnet pack src/Pushq -c Release -p:Version="$V" -o out
+          dotnet pack src/Pushq.S3 -c Release -p:Version="$V" -o out
       - name: NuGet login (OIDC)
         if: env.NUGET_USER != ''
         id: login
@@ -538,7 +542,10 @@ jobs:
 
   # The Go SDK is a nested module: `go get .../sdks/go@vX.Y.Z` resolves the
   # tag `sdks/go/vX.Y.Z`, not the repo-root tag. Nothing to upload — the proxy
-  # fetches from the tag itself.
+  # fetches from the tag itself. The S3 fallback store is its own module
+  # (sdks/go/s3store, so the core SDK stays dependency-free) and gets its own
+  # tag `sdks/go/s3store/vX.Y.Z`. sdks/go/internal/e2es3 is test-only: never
+  # tagged.
   go-sdk-tag:
     needs: version
     if: needs.version.outputs.release == 'true'
@@ -548,14 +555,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0, ref: "${{ needs.version.outputs.sha }}" }
-      - name: Tag sdks/go
+      - name: Tag sdks/go and sdks/go/s3store
+        env:
+          V: ${{ needs.version.outputs.version }}
         run: |
-          TAG="sdks/go/v${{ needs.version.outputs.version }}"
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "$TAG already exists; nothing to do"
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "$TAG"
-          git push origin "$TAG"
+          for TAG in "sdks/go/v$V" "sdks/go/s3store/v$V"; do
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              echo "$TAG already exists; nothing to do"
+              continue
+            fi
+            git tag "$TAG"
+            git push origin "$TAG"
+          done

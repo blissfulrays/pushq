@@ -53,9 +53,7 @@ export async function verifySignature(opts: VerifyOptions): Promise<string> {
   message.set(prefix);
   message.set(payload, prefix.length);
 
-  const key = await crypto.subtle.importKey(
-    "raw", signingKey(opts.secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
-  );
+  const key = await importKey(opts.secret, "verify");
 
   for (const part of sigHeader.split(/\s+/)) {
     const [version, sig] = splitOnce(part, ",");
@@ -83,18 +81,31 @@ export async function sign(
   const message = new Uint8Array(prefix.length + body.length);
   message.set(prefix);
   message.set(body, prefix.length);
-  const key = await crypto.subtle.importKey(
-    "raw", signingKey(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
-  );
+  const key = await importKey(secret, "sign");
   const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, toArrayBuffer(message)));
   return `v1,${b64encode(mac)}`;
 }
 
-function signingKey(secret: string): ArrayBuffer {
+/** HMAC key from a "whsec_<base64>" or raw secret; a malformed one is a WebhookVerificationError. */
+async function importKey(secret: string, usage: "sign" | "verify"): Promise<CryptoKey> {
+  let raw: Uint8Array;
   if (secret.startsWith("whsec_")) {
-    return toArrayBuffer(b64decode(secret.slice("whsec_".length)));
+    try {
+      raw = b64decode(secret.slice("whsec_".length));
+    } catch {
+      throw new WebhookVerificationError("invalid secret: whsec_ value is not base64");
+    }
+  } else {
+    raw = new TextEncoder().encode(secret);
   }
-  return toArrayBuffer(new TextEncoder().encode(secret));
+  if (raw.length === 0) throw new WebhookVerificationError("invalid secret: empty");
+  try {
+    return await crypto.subtle.importKey(
+      "raw", toArrayBuffer(raw), { name: "HMAC", hash: "SHA-256" }, false, [usage],
+    );
+  } catch {
+    throw new WebhookVerificationError("invalid secret");
+  }
 }
 
 function headerGetter(

@@ -14,6 +14,11 @@ namespace Pushq.Tests;
 // Request-shape tests against a recording handler: no server needed.
 public class ClientTests
 {
+    internal static readonly RetryOptions FastRetry = new()
+    {
+        InitialDelay = TimeSpan.FromMilliseconds(1), MaxDelay = TimeSpan.FromMilliseconds(5), MaxElapsed = TimeSpan.FromMilliseconds(200),
+    };
+
     private sealed class Recorder : HttpMessageHandler
     {
         public readonly List<(string Method, string Url, string? Auth, string? Body)> Requests = new();
@@ -28,7 +33,9 @@ public class ClientTests
         }
     }
 
-    private static (PushqClient, Recorder) Client(string? apiKey = "pq_test")
+    // noRetry: tests that compare exact create-task bodies turn retries off, so
+    // the client doesn't add a generated task_id (see RetryTests for that).
+    private static (PushqClient, Recorder) Client(string? apiKey = "pq_test", bool noRetry = false)
     {
         var rec = new Recorder();
         var client = new PushqClient(new PushqClientOptions
@@ -36,6 +43,7 @@ public class ClientTests
             BaseUrl = "http://pushq.test/",
             ApiKey = apiKey,
             HttpClient = new HttpClient(rec),
+            Retry = noRetry ? RetryOptions.None : FastRetry,
         });
         return (client, rec);
     }
@@ -114,7 +122,7 @@ public class ClientTests
     [Fact]
     public async Task CreateTaskEncodesBodyDelayAndJson()
     {
-        var (c, rec) = Client();
+        var (c, rec) = Client(noRetry: true); // exact create-task bodies: no generated task_id
         rec.Status = HttpStatusCode.Created;
         rec.Response = @"{""id"":""t1"",""queue"":""q"",""state"":""pending"",""url"":""/x"",""method"":""POST"",
             ""schedule_time"":""2026-01-02T03:04:05Z"",""created_at"":""2026-01-02T03:04:05Z"",
@@ -155,7 +163,7 @@ public class ClientTests
     [Fact]
     public async Task TypedJsonBodyIsSerializedAsTheModel()
     {
-        var (c, rec) = Client();
+        var (c, rec) = Client(noRetry: true); // exact create-task bodies: no generated task_id
         rec.Status = HttpStatusCode.Created;
         rec.Response = TaskJson;
         object body = new SendDm { AccountId = 42, Text = "hi", Plan = Plan.Pro };
@@ -171,6 +179,7 @@ public class ClientTests
         var c = new PushqClient(new PushqClientOptions
         {
             BaseUrl = "http://pushq.test", HttpClient = new HttpClient(rec),
+            Retry = RetryOptions.None, // exact body below: no generated task_id
             JsonBodySerializerOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web),
         });
         rec.Status = HttpStatusCode.Created;
@@ -182,7 +191,7 @@ public class ClientTests
     [Fact]
     public async Task CreateQueueIsSentOnTasksAndBatches()
     {
-        var (c, rec) = Client();
+        var (c, rec) = Client(noRetry: true); // exact create-task bodies: no generated task_id
         rec.Status = HttpStatusCode.Created;
         rec.Response = TaskJson;
         var cfg = new QueueConfig { RateLimits = new RateLimits { MaxDispatchesPerSecond = 10 } };
@@ -203,7 +212,7 @@ public class ClientTests
     [Fact]
     public async Task CreateQueueSendsHourlyRateLimit()
     {
-        var (c, rec) = Client();
+        var (c, rec) = Client(noRetry: true); // exact create-task bodies: no generated task_id
         rec.Status = HttpStatusCode.Created;
         rec.Response = TaskJson;
         var cfg = new QueueConfig { RateLimits = new RateLimits { MaxDispatchesPerHour = 1000 } };
@@ -219,6 +228,13 @@ public class ClientTests
             c.CreateTaskAsync("q", new TaskCreate { Body = new byte[1], JsonBody = new { } }));
         await Assert.ThrowsAsync<ArgumentException>(() =>
             c.CreateTaskAsync("q", new TaskCreate { Delay = TimeSpan.FromSeconds(1), ScheduleTime = DateTimeOffset.UtcNow }));
+        var both = await Assert.ThrowsAsync<ArgumentException>(() =>
+            c.CreateTaskAsync("q", new TaskCreate { Url = "https://a.example/x", Path = "/x" }));
+        Assert.Equal("pushq: set Url or Path, not both", both.Message);
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            c.CreateTasksAsync("q", new[] { new TaskCreate { Url = "https://a.example/x", Path = "/x" } }));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            c.CreateTaskAsync("q", new TaskCreate { Path = "/x", ExpiresAt = DateTimeOffset.UtcNow.AddHours(1), ExpireAfter = TimeSpan.FromHours(1) }));
         Assert.Empty(rec.Requests);
     }
 
@@ -262,7 +278,7 @@ public class ClientTests
     [Fact]
     public async Task RetryAfterAndRateFactorSettingsAreSentIncludingFalse()
     {
-        var (c, rec) = Client();
+        var (c, rec) = Client(noRetry: true); // exact create-task bodies: no generated task_id
         rec.Response = QueueJson;
         await c.UpsertQueueAsync("q", new QueueConfig { Retry = new RetryConfig { RetryAfterCountsAsAttempt = false } });
         Assert.Equal(@"{""retry"":{""retry_after_counts_as_attempt"":false}}", rec.Requests[0].Body);
@@ -298,7 +314,7 @@ public class ClientTests
     [Fact]
     public async Task CreateTaskAndBatchSendExpiry()
     {
-        var (c, rec) = Client();
+        var (c, rec) = Client(noRetry: true); // exact create-task bodies: no generated task_id
         rec.Status = HttpStatusCode.Created;
         rec.Response = TaskJson;
         await c.CreateTaskAsync("q", new TaskCreate { Path = "/p", ExpiresAt = new DateTimeOffset(2026, 12, 17, 9, 0, 0, TimeSpan.Zero) });
@@ -443,12 +459,47 @@ public class ClientTests
         Assert.Equal(409, ex.Status);
         Assert.Equal("already_exists", ex.Code);
         Assert.Equal("task t1 exists", ex.Detail);
+        Assert.True(ex.IsCode("already_exists"));
+        Assert.False(ex.IsCode("not_found"));
+        Assert.Single(rec.Requests); // a 409 on the first attempt is not retried
 
         rec.Status = HttpStatusCode.BadGateway;
         rec.Response = "<html>bad gateway</html>";
         var ex2 = await Assert.ThrowsAsync<PushqException>(() => c.GetQueueAsync("q"));
         Assert.Equal(502, ex2.Status);
         Assert.Equal("internal", ex2.Code);
+    }
+
+    [Fact]
+    public async Task ListQueuesFiltersByStateWithTaskCounts()
+    {
+        var (c, rec) = Client();
+        rec.Response = @"{""queues"":[" + QueueJson.Replace(@"""state"":""paused"",", @"""state"":""paused"",""task_count"":12,") + "," + QueueJson + @"]}";
+        var page = await c.ListQueuesAsync(new ListQueuesOptions { NamePrefix = "user/", State = QueueState.Paused, TaskCounts = true, PageSize = 5 });
+        Assert.Equal("http://pushq.test/v1/queues?name_prefix=user%2F&state=paused&task_counts=true&page_size=5", rec.Requests[0].Url);
+        Assert.Equal(12, page.Items[0].TaskCount);
+        Assert.Null(page.Items[1].TaskCount);
+
+        await c.ListQueuesAsync(new ListQueuesOptions { State = QueueState.Disabled });
+        await c.ListQueuesAsync();
+        Assert.Equal("http://pushq.test/v1/queues?state=disabled", rec.Requests[1].Url);
+        Assert.Equal("http://pushq.test/v1/queues", rec.Requests[2].Url);
+    }
+
+    [Fact]
+    public async Task CountQueues()
+    {
+        var (c, rec) = Client();
+        rec.Response = @"{""total"":6,""running"":3,""paused"":2,""disabled"":1}";
+        var n = await c.CountQueuesAsync("user/");
+        Assert.Equal("GET", rec.Requests[0].Method);
+        Assert.Equal("http://pushq.test/v1/queues:count?name_prefix=user%2F", rec.Requests[0].Url);
+        Assert.Equal(6, n.Total);
+        Assert.Equal(3, n.Running);
+        Assert.Equal(2, n.Paused);
+        Assert.Equal(1, n.Disabled);
+        await c.CountQueuesAsync();
+        Assert.Equal("http://pushq.test/v1/queues:count", rec.Requests[1].Url);
     }
 
     [Fact]

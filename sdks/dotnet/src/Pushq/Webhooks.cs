@@ -48,7 +48,7 @@ namespace Pushq
         /// <param name="payload">The raw request body, exactly as received.</param>
         /// <param name="tolerance">Max timestamp skew; default 5 minutes. <see cref="TimeSpan.Zero"/> disables the check.</param>
         /// <param name="now">Override "now" (tests).</param>
-        /// <exception cref="WebhookVerificationException">The signature, timestamp or headers are invalid.</exception>
+        /// <exception cref="WebhookVerificationException">The signature, timestamp, headers or a whsec_ secret are invalid.</exception>
         public static string VerifySignature(string secret, Func<string, string?> header, byte[] payload,
             TimeSpan? tolerance = null, DateTimeOffset? now = null)
         {
@@ -70,7 +70,7 @@ namespace Pushq
                     throw new WebhookVerificationException("timestamp outside tolerance");
             }
 
-            var expected = Mac(SigningKey(secret), id!, ts, payload);
+            var expected = Mac(SigningKey(secret, verifying: true), id!, ts, payload);
             foreach (var part in sigHeader!.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 var comma = part.IndexOf(',');
@@ -106,9 +106,11 @@ namespace Pushq
 
         /// <summary>Computes a "v1,&lt;base64&gt;" signature (tests and tooling).</summary>
         public static string Sign(string secret, string msgId, long timestampSeconds, byte[] payload)
-            => "v1," + Convert.ToBase64String(Mac(SigningKey(secret), msgId, timestampSeconds, payload));
+            => "v1," + Convert.ToBase64String(Mac(SigningKey(secret, verifying: false), msgId, timestampSeconds, payload));
 
-        private static byte[] SigningKey(string secret)
+        // A malformed whsec_ secret is a verification failure when verifying
+        // (so receivers only need to catch one type) and a bad argument when signing.
+        private static byte[] SigningKey(string secret, bool verifying)
         {
             if (secret == null) throw new ArgumentNullException(nameof(secret));
             if (secret.StartsWith(SecretPrefix, StringComparison.Ordinal))
@@ -119,6 +121,7 @@ namespace Pushq
                 }
                 catch (FormatException)
                 {
+                    if (verifying) throw new WebhookVerificationException("invalid whsec_ secret (not base64)");
                     throw new ArgumentException("invalid whsec_ secret (not base64)", nameof(secret));
                 }
             }

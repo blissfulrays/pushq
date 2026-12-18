@@ -182,7 +182,10 @@ long-lived key is stored anywhere.
    `NuGet/login` knows which account's policy to use.
 
 The package ID `Pushq` was unclaimed when the SDK was added; the first
-publish claims it for the account above. Packages are signed by nuget.org and
+publish claims it for the account above. The job also packs and pushes
+**`Pushq.S3`** (the fallback store on Amazon S3), at the same version; its
+first publish claims that ID too, so make sure the trusted publishing policy
+covers both packages. Packages are signed by nuget.org and
 ship a `.snupkg` with symbols and SourceLink, so debuggers step into the SDK
 source.
 
@@ -221,8 +224,11 @@ Nothing to publish and no account to create. Go modules are fetched straight
 from git tags, and the proxy indexes them on first request.
 
 The only requirement is the tag name: a module in `sdks/go` is versioned by the
-tag **`sdks/go/v0.1.0`**, not the repo-root `v0.1.0`. The `go-sdk-tag` job
-creates it for you on every release.
+tag **`sdks/go/v0.1.0`**, not the repo-root `v0.1.0`. The S3 fallback store is
+a separate module in `sdks/go/s3store` (so the core SDK keeps no dependencies)
+and is versioned by **`sdks/go/s3store/v0.1.0`**. The `go-sdk-tag` job creates
+both tags on every release. `sdks/go/internal/e2es3` is a test-only module and
+is never tagged.
 
 ---
 

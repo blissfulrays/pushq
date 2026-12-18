@@ -21,6 +21,19 @@ Quickstart::
     )
 """
 from ._client import DEFAULT_BASE_URL, UNSET, AsyncPushq, Pushq, PushqError
+from ._retry import RetryConfig
+from ._fallback import (
+    AsyncStore,
+    DirectoryStore,
+    EnqueueItemResult,
+    EnqueueResult,
+    FallbackConfig,
+    FallbackRecordError,
+    FlushReport,
+    RecordInfo,
+    Store,
+    StoreFull,
+)
 from ._models import (
     Attempt,
     BatchError,
@@ -30,6 +43,7 @@ from ._models import (
     Page,
     Queue,
     QueueConfig,
+    QueueCounts,
     QueueStats,
     RateLimitOverride,
     RateLimits,
@@ -46,12 +60,24 @@ __all__ = [
     "Pushq",
     "AsyncPushq",
     "PushqError",
+    "RetryConfig",
+    "FallbackConfig",
+    "Store",
+    "AsyncStore",
+    "DirectoryStore",
+    "StoreFull",
+    "FallbackRecordError",
+    "RecordInfo",
+    "EnqueueResult",
+    "EnqueueItemResult",
+    "FlushReport",
     "RateLimits",
     "RateLimitOverride",
     "Retry",
     "Target",
     "Queue",
     "QueueConfig",
+    "QueueCounts",
     "QueueStats",
     "Task",
     "Attempt",

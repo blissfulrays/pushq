@@ -30,9 +30,12 @@ async fn recorder() -> (MockServer, Client) {
         .with_priority(3)
         .mount(&srv)
         .await;
+    // Retries off: no generated task_id, so request bodies are exactly
+    // what the caller set (generated IDs are tested in retry.rs).
     let c = Client::builder()
         .base_url(srv.uri())
         .api_key("test-key")
+        .no_retry()
         .build()
         .unwrap();
     (srv, c)
@@ -628,4 +631,199 @@ fn task_and_stats_read_fields() {
         (st.expired, st.expired_last_1m, st.expired_last_1h),
         (7, 1, 4)
     );
+}
+
+#[tokio::test]
+async fn unlimited_max_attempts() {
+    // -1 means unlimited: it must be sendable and must decode on queues and tasks.
+    let (srv, c) = recorder().await;
+    let cfg = QueueConfig {
+        retry: Some(Retry {
+            max_attempts: Some(-1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    c.upsert_queue("q", &cfg).await.unwrap();
+    assert_eq!(
+        body(&requests(&srv).await[0]),
+        json!({"retry": {"max_attempts": -1}})
+    );
+
+    let q: Queue =
+        serde_json::from_str(r#"{"name":"q","state":"running","retry":{"max_attempts":-1}}"#)
+            .unwrap();
+    assert_eq!(q.retry.max_attempts, -1);
+    let t: Task = serde_json::from_str(
+        r#"{"id":"t","queue":"q","state":"pending","retry":{"max_attempts":-1}}"#,
+    )
+    .unwrap();
+    assert_eq!(t.retry.unwrap().max_attempts, Some(-1));
+}
+
+#[tokio::test]
+async fn list_queues_filters_and_task_counts() {
+    let srv = MockServer::start().await;
+    Mock::given(path("/v1/queues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"queues": [
+            {"name": "a", "state": "paused", "task_count": 12},
+            {"name": "b", "state": "paused"}
+        ]})))
+        .mount(&srv)
+        .await;
+    let c = Client::builder().base_url(srv.uri()).build().unwrap();
+    let page = c
+        .list_queues(&ListQueuesParams {
+            name_prefix: Some("t/".into()),
+            state: Some(QueueState::Paused),
+            task_counts: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.queues[0].task_count, Some(12));
+    assert_eq!(page.queues[1].task_count, None);
+    c.list_queues(&ListQueuesParams {
+        state: Some(QueueState::Disabled),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let reqs = requests(&srv).await;
+    assert_eq!(
+        reqs[0].url.query(),
+        Some("name_prefix=t%2F&state=paused&task_counts=true")
+    );
+    assert_eq!(reqs[1].url.query(), Some("state=disabled"));
+}
+
+#[tokio::test]
+async fn count_queues() {
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/queues:count"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"total": 6, "running": 3, "paused": 2, "disabled": 1})),
+        )
+        .mount(&srv)
+        .await;
+    let c = Client::builder().base_url(srv.uri()).build().unwrap();
+    let n = c.count_queues(Some("tenants/")).await.unwrap();
+    assert_eq!((n.total, n.running, n.paused, n.disabled), (6, 3, 2, 1));
+    c.count_queues(None).await.unwrap();
+    let reqs = requests(&srv).await;
+    assert_eq!(reqs[0].url.query(), Some("name_prefix=tenants%2F"));
+    assert_eq!(reqs[1].url.query(), None);
+}
+
+#[tokio::test]
+async fn target_headers_none_set_or_cleared() {
+    let (srv, c) = recorder().await;
+    let patch = |headers| QueuePatch {
+        target: Some(Target {
+            headers,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    c.patch_queue("q", &patch(None)).await.unwrap();
+    c.patch_queue(
+        "q",
+        &patch(Some([("x-env".to_owned(), "prod".to_owned())].into())),
+    )
+    .await
+    .unwrap();
+    c.patch_queue("q", &patch(Some(Default::default())))
+        .await
+        .unwrap();
+    let reqs = requests(&srv).await;
+    assert_eq!(body(&reqs[0]), json!({"target": {}}));
+    assert_eq!(
+        body(&reqs[1]),
+        json!({"target": {"headers": {"x-env": "prod"}}})
+    );
+    assert_eq!(
+        body(&reqs[2]),
+        json!({"target": {"headers": {}}}),
+        "an empty map clears the headers"
+    );
+}
+
+#[tokio::test]
+async fn mutually_exclusive_fields_rejected_before_sending() {
+    let (srv, c) = recorder().await;
+    let base = TaskCreate::to_path("/p");
+    let cases = [
+        (
+            TaskCreate {
+                body: Some(b"x".to_vec()),
+                json_body: Some(json!({})),
+                ..base.clone()
+            },
+            "pushq: set body or json_body, not both",
+        ),
+        (
+            TaskCreate {
+                url: Some("https://x.test".into()),
+                ..base.clone()
+            },
+            "pushq: set url or path, not both",
+        ),
+        (
+            TaskCreate {
+                schedule_time: Some(Utc::now()),
+                delay_seconds: Some(1.0),
+                ..base.clone()
+            },
+            "pushq: set schedule_time or delay_seconds, not both",
+        ),
+        (
+            TaskCreate {
+                expires_at: Some(Utc::now()),
+                expire_after_seconds: Some(1.0),
+                ..base.clone()
+            },
+            "pushq: set expires_at or expire_after_seconds, not both",
+        ),
+    ];
+    for (task, msg) in cases {
+        let err = c.create_task("q", &task).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+        assert_eq!(err.to_string(), msg);
+        let err = c
+            .create_tasks("q", &[base.clone(), task])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+        assert!(
+            err.to_string().starts_with("pushq: tasks[1]: set "),
+            "{err}"
+        );
+    }
+    assert!(requests(&srv).await.is_empty());
+}
+
+#[test]
+fn webhook_malformed_secret_is_a_verification_error() {
+    let headers = [
+        ("webhook-id", "q/t"),
+        ("webhook-timestamp", "1700000000"),
+        ("webhook-signature", "v1,AAAA"),
+    ];
+    let err: VerificationError =
+        verify_signature_with_tolerance("whsec_!!!not base64", &headers, b"{}", None).unwrap_err();
+    assert_eq!(err.reason(), "invalid whsec_ secret");
+}
+
+#[test]
+fn is_code_on_errors() {
+    let e = Error::Api(ApiError {
+        status: 409,
+        code: "already_exists".into(),
+        detail: String::new(),
+    });
+    assert!(e.is_code("already_exists") && !e.is_code("not_found"));
+    assert!(!Error::InvalidArgument("x".into()).is_code("already_exists"));
 }

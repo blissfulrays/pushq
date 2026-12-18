@@ -222,6 +222,9 @@ class Queue:
     """While a Retry-After cooldown runs, no new deliveries start before this."""
     last_cooldown: Optional[Cooldown] = None
     """The response that set the current or most recent cooldown."""
+    task_count: Optional[int] = None
+    """Unfinished tasks (pending, scheduled or running); set only by
+    ``list_queues(task_counts=True)``."""
 
     @classmethod
     def from_wire(cls, w: Dict[str, Any]) -> "Queue":
@@ -244,6 +247,27 @@ class Queue:
             effective_rate_limits=RateLimits.from_wire(eff) if eff else None,
             cooldown_until=_dt(w.get("cooldown_until")),
             last_cooldown=Cooldown.from_wire(w.get("last_cooldown")),
+            task_count=w.get("task_count"),
+        )
+
+
+@dataclass
+class QueueCounts:
+    """How many queues are in each run state (``count_queues``)."""
+
+    total: int = 0
+    running: int = 0
+    paused: int = 0
+    disabled: int = 0
+
+    @classmethod
+    def from_wire(cls, w: Optional[Dict[str, Any]]) -> "QueueCounts":
+        w = w or {}
+        return cls(
+            total=w.get("total", 0),
+            running=w.get("running", 0),
+            paused=w.get("paused", 0),
+            disabled=w.get("disabled", 0),
         )
 
 

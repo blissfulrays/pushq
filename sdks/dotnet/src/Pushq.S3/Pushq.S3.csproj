@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Same targets as Pushq (AWSSDK.S3 ships netstandard2.0 and net8.0+ assets).
+         Override with -p:PushqTargetFrameworks=... like Pushq. -->
+    <PushqTargetFrameworks Condition="'$(PushqTargetFrameworks)' == ''">netstandard2.0;net10.0</PushqTargetFrameworks>
+    <TargetFrameworks>$(PushqTargetFrameworks)</TargetFrameworks>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Pushq.S3</RootNamespace>
+    <AssemblyName>Pushq.S3</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+
+    <!-- Overwritten by the release workflow (-p:Version=X.Y.Z). -->
+    <Version>1.0.0-dev</Version>
+
+    <PackageId>Pushq.S3</PackageId>
+    <Authors>blissfulrays</Authors>
+    <Description>Amazon S3 fallback store for the pushq .NET client: keeps tasks that couldn't be sent while pushq was unreachable in an S3 bucket (or any S3-compatible storage with conditional writes) until the client sends them.</Description>
+    <PackageTags>pushq;task-queue;cloud-tasks;s3;aws;fallback;outbox;queue;background-jobs</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/blissfulrays/pushq</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/blissfulrays/pushq</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 4.x: PutObjectRequest.IfNoneMatch / IfMatch (S3 conditional writes). -->
+    <PackageReference Include="AWSSDK.S3" Version="4.0.104.12" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Pushq/Pushq.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+</Project>

@@ -89,12 +89,14 @@ public sealed class PushqServer : IAsyncLifetime
 public class IntegrationTests : IClassFixture<PushqServer>, IDisposable
 {
     private readonly PushqClient _client;
+    private readonly PushqServer _server;
     private readonly HttpListener _receiver = new();
     private readonly ConcurrentQueue<(Dictionary<string, string> Headers, byte[] Body)> _received = new();
     private readonly string _receiverUrl = "";
 
     public IntegrationTests(PushqServer server)
     {
+        _server = server;
         _client = new PushqClient(server.BaseUrl == "" ? "http://unused" : server.BaseUrl);
         if (server.BaseUrl == "") return;
         _receiverUrl = $"http://127.0.0.1:{PushqServer.FreePort()}";
@@ -287,4 +289,206 @@ public class IntegrationTests : IClassFixture<PushqServer>, IDisposable
 
         await _client.DeleteQueueAsync(queue);
     }
+
+    private static readonly RetryOptions QuickRetry = new() { InitialDelay = TimeSpan.FromMilliseconds(20), MaxElapsed = TimeSpan.FromSeconds(10) };
+
+    [IntegrationFact]
+    public async Task LostCreateResponseIsRetriedWithoutADuplicate()
+    {
+        const string queue = "dotnet-lost-response";
+        await _client.UpsertQueueAsync(queue, new QueueConfig { Target = new Target { BaseUrl = _receiverUrl } });
+        await _client.PauseQueueAsync(queue);
+
+        // The first create reaches pushq, but the SDK gets a 502 instead of the response.
+        using var proxy = new LossyProxy(_server.BaseUrl, req => req.HttpMethod == "POST" && req.RawUrl!.EndsWith("/tasks"));
+        using var viaProxy = new PushqClient(new PushqClientOptions { BaseUrl = proxy.Url, Retry = QuickRetry });
+        var task = await viaProxy.CreateTaskAsync(queue, new TaskCreate { Path = "/x", JsonBody = new { n = 1 } });
+
+        Assert.Equal(1, proxy.Dropped);
+        Assert.Equal(queue, task.Queue);
+        Assert.Matches("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", task.Id);
+        var all = await _client.ListTasksAsync(queue);
+        Assert.Equal(task.Id, Assert.Single(all.Items).Id);
+
+        // Same for a batch: the retry's already_exists items come back as tasks.
+        proxy.DropNext(req => req.RawUrl!.EndsWith("/tasks:batch"));
+        var batch = await viaProxy.CreateTasksAsync(queue, new[] { new TaskCreate { Path = "/a" }, new TaskCreate { TaskId = "dotnet-b", Path = "/b" } });
+        Assert.Equal(2, proxy.Dropped);
+        Assert.All(batch, r => Assert.Null(r.Error));
+        Assert.Equal("dotnet-b", batch[1].Task?.Id);
+        Assert.Equal(3, (await _client.ListTasksAsync(queue)).Items.Count);
+
+        await _client.DeleteQueueAsync(queue);
+    }
+
+    [IntegrationFact]
+    public async Task DroppedConnectionsAreRetried()
+    {
+        const string queue = "dotnet-dropped-connections";
+        await _client.UpsertQueueAsync(queue, new QueueConfig { Target = new Target { BaseUrl = _receiverUrl } });
+        await _client.PauseQueueAsync(queue);
+
+        using var proxy = new FlakyTcpProxy(new Uri(_server.BaseUrl), dropFirst: 2);
+        using var viaProxy = new PushqClient(new PushqClientOptions { BaseUrl = proxy.Url, Retry = QuickRetry });
+        var task = await viaProxy.CreateTaskAsync(queue, new TaskCreate { Path = "/x" });
+        Assert.True(proxy.Accepted >= 3, $"accepted {proxy.Accepted}");
+        Assert.Equal(task.Id, Assert.Single((await _client.ListTasksAsync(queue)).Items).Id);
+
+        await _client.DeleteQueueAsync(queue);
+    }
+}
+
+// Forwards HTTP requests to pushq. A request matching the drop rule is forwarded,
+// but its response is discarded and the caller gets a 502 (a lost response).
+internal sealed class LossyProxy : IDisposable
+{
+    private readonly HttpListener _listener = new();
+    private readonly HttpClient _upstream = new();
+    private readonly string _target;
+    private Func<HttpListenerRequest, bool>? _drop;
+    private int _dropped;
+
+    public LossyProxy(string target, Func<HttpListenerRequest, bool> dropFirst)
+    {
+        _target = target;
+        _drop = dropFirst;
+        Url = $"http://127.0.0.1:{PushqServer.FreePort()}";
+        _listener.Prefixes.Add(Url + "/");
+        _listener.Start();
+        _ = Task.Run(Loop);
+    }
+
+    public string Url { get; }
+    public int Dropped => Volatile.Read(ref _dropped);
+
+    public void DropNext(Func<HttpListenerRequest, bool> rule) => Volatile.Write(ref _drop, rule);
+
+    private async Task Loop()
+    {
+        while (_listener.IsListening)
+        {
+            HttpListenerContext ctx;
+            try
+            {
+                ctx = await _listener.GetContextAsync();
+            }
+            catch (Exception)
+            {
+                return;
+            }
+            try
+            {
+                await Forward(ctx);
+            }
+            catch (Exception)
+            {
+                ctx.Response.Abort();
+            }
+        }
+    }
+
+    private async Task Forward(HttpListenerContext ctx)
+    {
+        using var ms = new MemoryStream();
+        await ctx.Request.InputStream.CopyToAsync(ms);
+        using var req = new HttpRequestMessage(new HttpMethod(ctx.Request.HttpMethod), _target + ctx.Request.RawUrl);
+        var auth = ctx.Request.Headers["Authorization"];
+        if (auth != null) req.Headers.TryAddWithoutValidation("Authorization", auth);
+        if (ms.Length > 0)
+        {
+            req.Content = new ByteArrayContent(ms.ToArray());
+            req.Content.Headers.TryAddWithoutValidation("Content-Type", ctx.Request.ContentType ?? "application/json");
+        }
+        using var resp = await _upstream.SendAsync(req);
+        var body = await resp.Content.ReadAsByteArrayAsync();
+
+        var rule = Volatile.Read(ref _drop);
+        if (rule != null && rule(ctx.Request) && Interlocked.CompareExchange(ref _drop, null, rule) == rule)
+        {
+            Interlocked.Increment(ref _dropped);
+            ctx.Response.StatusCode = 502;
+            body = Encoding.UTF8.GetBytes("<html>502 Bad Gateway</html>");
+            ctx.Response.ContentType = "text/html";
+        }
+        else
+        {
+            ctx.Response.StatusCode = (int)resp.StatusCode;
+            if (resp.Content.Headers.ContentType != null) ctx.Response.ContentType = resp.Content.Headers.ContentType.ToString();
+        }
+        ctx.Response.ContentLength64 = body.Length;
+        await ctx.Response.OutputStream.WriteAsync(body);
+        ctx.Response.Close();
+    }
+
+    public void Dispose()
+    {
+        if (_listener.IsListening) _listener.Stop();
+        _listener.Close();
+        _upstream.Dispose();
+    }
+}
+
+// A TCP proxy to pushq that resets its first connections, then pipes bytes through.
+internal sealed class FlakyTcpProxy : IDisposable
+{
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly Uri _target;
+    private readonly int _dropFirst;
+    private int _accepted;
+
+    public FlakyTcpProxy(Uri target, int dropFirst)
+    {
+        _target = target;
+        _dropFirst = dropFirst;
+        _listener.Start();
+        Url = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
+        _ = Task.Run(Loop);
+    }
+
+    public string Url { get; }
+    public int Accepted => Volatile.Read(ref _accepted);
+
+    private async Task Loop()
+    {
+        while (true)
+        {
+            TcpClient conn;
+            try
+            {
+                conn = await _listener.AcceptTcpClientAsync();
+            }
+            catch (Exception)
+            {
+                return;
+            }
+            if (Interlocked.Increment(ref _accepted) <= _dropFirst)
+            {
+                conn.Client.LingerState = new LingerOption(true, 0); // RST, not FIN
+                conn.Close();
+                continue;
+            }
+            _ = Task.Run(() => Pipe(conn));
+        }
+    }
+
+    private async Task Pipe(TcpClient conn)
+    {
+        using (conn)
+        using (var upstream = new TcpClient())
+        {
+            try
+            {
+                await upstream.ConnectAsync(_target.Host, _target.Port);
+                var a = conn.GetStream();
+                var b = upstream.GetStream();
+                await Task.WhenAny(a.CopyToAsync(b), b.CopyToAsync(a));
+            }
+            catch (Exception)
+            {
+                // connection closed
+            }
+        }
+    }
+
+    public void Dispose() => _listener.Stop();
 }

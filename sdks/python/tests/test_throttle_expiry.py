@@ -133,7 +133,8 @@ def test_patch_rate_limit_override_set_clear_and_unset():
 
 def test_create_task_and_batch_expiry():
     sent = []
-    with Pushq(client=httpx.Client(base_url="http://x", transport=recorder(sent))) as pq:
+    # retry=None: no client-generated task ids, so the bodies are exactly what was passed.
+    with Pushq(client=httpx.Client(base_url="http://x", transport=recorder(sent)), retry=None) as pq:
         pq.create_task("q", path="/p", expires_at=datetime(2026, 12, 17, 9))
         pq.create_task("q", path="/p", expire_after_seconds=3600)
         pq.create_task("q", path="/p", expires_at="2026-12-17T09:00:00Z")
@@ -160,7 +161,8 @@ def test_async_patch_and_create():
     sent = []
 
     async def run():
-        async with AsyncPushq(client=httpx.AsyncClient(base_url="http://x", transport=recorder(sent))) as pq:
+        async with AsyncPushq(client=httpx.AsyncClient(base_url="http://x", transport=recorder(sent)),
+                              retry=None) as pq:
             q = await pq.patch_queue("q", rate_limit_override=None)
             await pq.patch_queue("q", state="running")
             await pq.create_task("q", path="/p", expire_after_seconds=5)

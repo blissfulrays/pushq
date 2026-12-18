@@ -42,6 +42,8 @@
     <project.build.outputTimestamp>2026-01-01T00:00:00Z</project.build.outputTimestamp>
     <jackson.version>2.19.0</jackson.version>
     <junit.version>5.12.2</junit.version>
+    <!-- 2.29.20+ has If-Match/If-None-Match on PutObject (used by S3Store locks). -->
+    <awssdk.version>2.58.0</awssdk.version>
   </properties>
 
   <dependencies>
@@ -54,6 +56,16 @@
       <groupId>com.fasterxml.jackson.datatype</groupId>
       <artifactId>jackson-datatype-jsr310</artifactId>
       <version>${jackson.version}</version>
+    </dependency>
+
+    <!-- Only needed for io.pushq.s3.S3Store. Optional, so it is not pulled in
+         transitively: S3Store users add software.amazon.awssdk:s3 themselves.
+         Nothing outside io.pushq.s3 references AWS classes. -->
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>s3</artifactId>
+      <version>${awssdk.version}</version>
+      <optional>true</optional>
     </dependency>
 
     <dependency>

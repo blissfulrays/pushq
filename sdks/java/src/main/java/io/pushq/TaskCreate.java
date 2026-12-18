@@ -95,8 +95,36 @@ public final class TaskCreate {
         this.createQueue = b.createQueue;
     }
 
+    private TaskCreate(TaskCreate src, String taskId) {
+        this.taskId = taskId;
+        this.url = src.url;
+        this.path = src.path;
+        this.method = src.method;
+        this.headers = src.headers;
+        this.bodyBase64 = src.bodyBase64;
+        this.jsonBody = src.jsonBody;
+        this.jsonBodyTree = src.jsonBodyTree;
+        this.scheduleTime = src.scheduleTime;
+        this.delaySeconds = src.delaySeconds;
+        this.dispatchDeadlineSeconds = src.dispatchDeadlineSeconds;
+        this.expiresAt = src.expiresAt;
+        this.expireAfterSeconds = src.expireAfterSeconds;
+        this.retry = src.retry;
+        this.createQueue = src.createQueue;
+    }
+
     public static Builder builder() {
         return new Builder();
+    }
+
+    /** A copy of this task with the given ID; this instance is left untouched. */
+    TaskCreate withTaskId(String taskId) {
+        return new TaskCreate(this, taskId);
+    }
+
+    /** This task if it has an ID, else a copy with a fresh UUIDv7 ID. */
+    TaskCreate withGeneratedId() {
+        return taskId == null || taskId.isEmpty() ? withTaskId(Uuid7.generate()) : this;
     }
 
     public String getTaskId() {
@@ -179,7 +207,10 @@ public final class TaskCreate {
 
         /**
          * Client-chosen ID for deduplication; the server answers 409
-         * {@code already_exists} on collision. Omitted = server-generated UUIDv7.
+         * {@code already_exists} on collision. When omitted and the client
+         * retries automatically (the default), it generates a UUIDv7 before
+         * sending so a retry can't create the task twice; otherwise the server
+         * generates one.
          */
         public Builder taskId(String taskId) {
             this.taskId = taskId;

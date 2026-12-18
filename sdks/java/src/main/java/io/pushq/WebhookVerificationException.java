@@ -1,7 +1,7 @@
 package io.pushq;
 
 /**
- * Thrown by {@link Webhooks#verifySignature} when a webhook delivery cannot be
+ * Thrown by {@link Webhooks#verify} when a webhook delivery cannot be
  * authenticated: the timestamp is outside the allowed tolerance, no signature
  * in the header matches, or the inputs are malformed.
  */

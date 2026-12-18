@@ -26,6 +26,7 @@
   <a href="https://www.npmjs.com/package/pushq"><img src="https://img.shields.io/npm/v/pushq?label=npm" alt="npm"></a>
   <a href="https://pypi.org/project/pushq/"><img src="https://img.shields.io/pypi/v/pushq?label=pypi" alt="PyPI"></a>
   <a href="https://www.nuget.org/packages/Pushq"><img src="https://img.shields.io/nuget/v/Pushq?label=nuget" alt="NuGet"></a>
+  <a href="https://crates.io/crates/pushq"><img src="https://img.shields.io/crates/v/pushq?label=crates.io" alt="crates.io"></a>
   <a href="https://pkg.go.dev/github.com/blissfulrays/pushq/sdks/go"><img src="https://pkg.go.dev/badge/github.com/blissfulrays/pushq/sdks/go.svg" alt="Go Reference"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/blissfulrays/pushq" alt="MIT license"></a>
 </p>
@@ -73,14 +74,14 @@ app.post("/hooks/send-welcome", express.raw({ type: "*/*" }), async (req, res) =
 });
 ```
 
-The same flow in Python, Go, Java, .NET and curl is in the [quickstart](https://pushqueue.dev/docs/getting-started/quickstart/).
+The same flow in Python, Go, Java, .NET, Rust and curl is in the [quickstart](https://pushqueue.dev/docs/getting-started/quickstart/).
 
 ## Features
 
 - **Per-queue rate limits and concurrency caps:** token-bucket rate limiting with bursts, so a backlog never floods a downstream API. `Retry-After` on 429/503 pauses the queue for as long as the API asks (up to a cap you set), and a `Pushq-Rate-Factor` header or a temporary override lowers its rate for a while.
 - **Cloud Tasks–compatible retries:** exponential-then-linear backoff, `max_attempts` and `max_retry_duration`, plus **per-task overrides**.
 - **Scheduled and delayed delivery:** deliver now or up to a year ahead, with `delay_seconds` or `schedule_time`.
-- **Deduplication:** a client-chosen `task_id` makes enqueueing safe to retry.
+- **Deduplication:** a client-chosen `task_id` makes enqueueing safe to retry. The SDKs retry calls that fail because of pushq or the network on their own, and give each new task an ID first, so a retry never enqueues it twice.
 - **Dead-letter queues:** tasks that run out of retries land in a queue you can inspect and replay.
 - **Task expiry:** give a task `expires_at` or `expire_after_seconds` and it is never delivered late; it goes to the dead-letter queue or ends as `expired`.
 - **Signed delivery:** Standard Webhooks HMAC signatures, verified in constant time by every SDK, or static auth headers.
@@ -100,7 +101,7 @@ The same flow in Python, Go, Java, .NET and curl is in the [quickstart](https://
 | Go | `go get github.com/blissfulrays/pushq/sdks/go` | [source](sdks/go) |
 | Java | `io.github.blissfulrays:pushq` (Maven Central coming; [build from source](sdks/java)) | [source](sdks/java) |
 | .NET | `dotnet add package Pushq` | [source](sdks/dotnet) |
-| Rust | `cargo add pushq` (crates.io coming; until then `cargo add --git https://github.com/blissfulrays/pushq pushq`) | [source](sdks/rust) |
+| Rust | `cargo add pushq` | [source](sdks/rust) |
 | Anything else | Plain HTTP, described by an [OpenAPI 3.1 spec](https://api.pushqueue.dev/openapi.json) | [API reference](https://pushqueue.dev/docs/reference/api/) |
 
 Every SDK includes the client and a `verify_signature` helper for receivers. [Install and configure an SDK →](https://pushqueue.dev/docs/getting-started/sdks/)

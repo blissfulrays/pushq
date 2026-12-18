@@ -2,6 +2,7 @@ package io.pushq;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.Map;
 
 /** A task as returned by the server. */
@@ -92,6 +93,15 @@ public final class Task {
     /** Raw body (base64); only populated with {@code view=full}. */
     public String getBodyBase64() {
         return bodyBase64;
+    }
+
+    /**
+     * The raw body decoded from {@link #getBodyBase64()}, or {@code null} when
+     * absent (only {@code view=full} responses carry it, see
+     * {@link Pushq#getTaskFull}).
+     */
+    public byte[] body() {
+        return bodyBase64 == null ? null : Base64.getDecoder().decode(bodyBase64);
     }
 
     public Instant getScheduleTime() {

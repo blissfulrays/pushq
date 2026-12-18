@@ -1,8 +1,11 @@
 //! End-to-end tests against a real pushq server. Skipped unless PUSHQ_BIN
 //! points at a pushq binary (`go build -o pushq ./cmd/pushq`).
 
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pushq::*;
@@ -321,4 +324,258 @@ async fn pause_run_purge_and_patch() {
             .unwrap_err()
             .is_code("not_found")
     );
+}
+
+#[tokio::test]
+async fn queue_counts_and_header_clearing() {
+    let Some(srv) = start().await else { return };
+    let pq = Client::builder().base_url(&srv.url).build().unwrap();
+    let cfg = QueueConfig {
+        target: Some(Target {
+            base_url: Some("http://127.0.0.1:9".into()),
+            headers: Some([("x-env".to_owned(), "prod".to_owned())].into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    pq.upsert_queue("rs-count/a", &cfg).await.unwrap();
+    pq.upsert_queue("rs-count/b", &cfg).await.unwrap();
+    pq.pause_queue("rs-count/b").await.unwrap();
+    pq.create_task(
+        "rs-count/b",
+        &TaskCreate {
+            delay_seconds: Some(3600.0),
+            ..TaskCreate::to_path("/x")
+        },
+    )
+    .await
+    .unwrap();
+
+    let n = pq.count_queues(Some("rs-count/")).await.unwrap();
+    assert_eq!((n.total, n.running, n.paused, n.disabled), (2, 1, 1, 0));
+
+    let page = pq
+        .list_queues(&ListQueuesParams {
+            name_prefix: Some("rs-count/".into()),
+            state: Some(QueueState::Paused),
+            task_counts: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.queues.len(), 1);
+    assert_eq!(
+        (page.queues[0].name.as_str(), page.queues[0].task_count),
+        ("rs-count/b", Some(1))
+    );
+    let page = pq
+        .list_queues(&ListQueuesParams {
+            name_prefix: Some("rs-count/".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(page.queues.iter().all(|q| q.task_count.is_none()));
+
+    // None keeps the headers; an empty map clears them.
+    let patch = |headers| QueuePatch {
+        target: Some(Target {
+            headers,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let q = pq.patch_queue("rs-count/a", &patch(None)).await.unwrap();
+    assert_eq!(
+        q.target.headers.get("x-env").map(String::as_str),
+        Some("prod")
+    );
+    let q = pq
+        .patch_queue("rs-count/a", &patch(Some(Default::default())))
+        .await
+        .unwrap();
+    assert!(q.target.headers.is_empty(), "{:?}", q.target.headers);
+}
+
+/// What the test proxy does with a request.
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    /// Pass it to pushq and its response back.
+    Forward,
+    /// Pass it to pushq, drop pushq's response and answer 502.
+    LoseResponse,
+    /// Close the connection without an answer.
+    Close,
+}
+
+/// A proxy to pushq that does what `policy(connection number, request
+/// line)` says. One request per connection.
+fn proxy<F>(upstream: &str, policy: F) -> String
+where
+    F: Fn(usize, &str) -> Action + Send + Sync + 'static,
+{
+    let upstream = upstream.trim_start_matches("http://").to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let policy = Arc::new(policy);
+    std::thread::spawn(move || {
+        for (n, conn) in listener.incoming().enumerate() {
+            let Ok(mut client) = conn else { continue };
+            let (policy, upstream) = (policy.clone(), upstream.clone());
+            std::thread::spawn(move || {
+                let req = read_request(&mut client);
+                let line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let action = policy(n, &line);
+                if action == Action::Close {
+                    return;
+                }
+                // Ask pushq to close after answering, so reading to EOF
+                // gets the whole response.
+                let split = req.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
+                let mut up = TcpStream::connect(&upstream).unwrap();
+                up.write_all(&req[..split]).unwrap();
+                up.write_all(b"connection: close\r\n").unwrap();
+                up.write_all(&req[split..]).unwrap();
+                let mut resp = Vec::new();
+                up.read_to_end(&mut resp).unwrap();
+                if action == Action::LoseResponse {
+                    resp = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 11\r\nconnection: close\r\n\r\nbad gateway".to_vec();
+                }
+                let _ = client.write_all(&resp);
+            });
+        }
+    });
+    url
+}
+
+/// Reads one HTTP/1.1 request (head and Content-Length body).
+fn read_request(s: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            if buf.len() >= end + 4 + len {
+                return buf;
+            }
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return buf,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+fn fast_retries() -> RetryConfig {
+    RetryConfig {
+        max_elapsed: Duration::from_secs(10),
+        initial_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(50),
+    }
+}
+
+#[tokio::test]
+async fn lost_response_creates_exactly_one_task() {
+    let Some(srv) = start().await else { return };
+    let direct = Client::builder().base_url(&srv.url).build().unwrap();
+    direct
+        .upsert_queue(
+            "rs-lost",
+            &QueueConfig {
+                target: Some(Target {
+                    base_url: Some("http://127.0.0.1:9".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let lost = Arc::new(AtomicBool::new(false));
+    let seen = lost.clone();
+    let url = proxy(&srv.url, move |_, line| {
+        if line.starts_with("POST /v1/queues/rs-lost/tasks ") && !seen.swap(true, Ordering::SeqCst)
+        {
+            Action::LoseResponse
+        } else {
+            Action::Forward
+        }
+    });
+    let pq = Client::builder()
+        .base_url(url)
+        .retry(fast_retries())
+        .build()
+        .unwrap();
+
+    let task = pq
+        .create_task(
+            "rs-lost",
+            &TaskCreate {
+                delay_seconds: Some(3600.0),
+                ..TaskCreate::to_path("/x")
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        lost.load(Ordering::SeqCst),
+        "the proxy never lost a response"
+    );
+    assert_eq!(task.id.len(), 36, "generated UUIDv7 id: {}", task.id);
+
+    let page = direct
+        .list_tasks("rs-lost", &ListTasksParams::default())
+        .await
+        .unwrap();
+    assert_eq!(page.tasks.len(), 1);
+    assert_eq!(page.tasks[0].id, task.id);
+}
+
+#[tokio::test]
+async fn closed_connections_then_success() {
+    let Some(srv) = start().await else { return };
+    let closed = Arc::new(AtomicUsize::new(0));
+    let count = closed.clone();
+    let url = proxy(&srv.url, move |n, _| {
+        if n < 2 {
+            count.fetch_add(1, Ordering::SeqCst);
+            Action::Close
+        } else {
+            Action::Forward
+        }
+    });
+    let pq = Client::builder()
+        .base_url(url)
+        .retry(fast_retries())
+        .build()
+        .unwrap();
+    let task = pq
+        .create_task(
+            "rs-closed",
+            &TaskCreate {
+                delay_seconds: Some(3600.0),
+                create_queue: Some(QueueConfig::default()),
+                ..TaskCreate::to_url("http://127.0.0.1:9/x")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
+
+    let direct = Client::builder().base_url(&srv.url).build().unwrap();
+    let page = direct
+        .list_tasks("rs-closed", &ListTasksParams::default())
+        .await
+        .unwrap();
+    assert_eq!(page.tasks.len(), 1);
+    assert_eq!(page.tasks[0].id, task.id);
 }

@@ -57,7 +57,8 @@ function recorder(reply: unknown) {
     });
     return new Response(JSON.stringify(reply), { status: 200, headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
-  return { calls, pq: new Pushq({ baseUrl: "http://pushq.test", fetch: fetchFn }) };
+  // Retries off: with them on, createTask bodies also carry a generated task_id.
+  return { calls, pq: new Pushq({ baseUrl: "http://pushq.test", fetch: fetchFn, retry: false }) };
 }
 
 describe("rate limit override on patchQueue", () => {
