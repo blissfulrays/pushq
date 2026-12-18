@@ -38,6 +38,10 @@ type Server struct {
 	MetricsHandler    http.Handler
 	Now               func() time.Time
 	Role              func() string // "leader" | "follower" for readyz
+	// Draining reports that shutdown has begun. /readyz then answers 503 so
+	// load balancers stop sending new traffic, while the API keeps serving
+	// until in-flight deliveries have drained.
+	Draining func() bool
 
 	loginLimiter limiterMap
 	routes       chi.Routes // the built router, walked to generate /openapi.json

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -141,6 +143,7 @@ func runServe(ctx context.Context, cfg config.Config, dev bool) error {
 			"redirect_uri", firstNonEmpty(cfg.WorkOS.RedirectURI, "<origin>/v1/auth/workos/callback"))
 	}
 
+	var draining atomic.Bool
 	srv := &api.Server{
 		Store:    st,
 		Auth:     authn,
@@ -154,6 +157,7 @@ func runServe(ctx context.Context, cfg config.Config, dev bool) error {
 		MetricsHandler:    reg.Handler(),
 		Now:               time.Now,
 		Role:              disp.Role,
+		Draining:          draining.Load,
 	}
 	switch open, err := authn.IsOpen(ctx); {
 	case err != nil:
@@ -173,6 +177,13 @@ func runServe(ctx context.Context, cfg config.Config, dev bool) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	// Lets `pushq healthcheck` find the server even when --listen moved it.
+	writeListenAddr(ln.Addr().String())
+
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -180,8 +191,8 @@ func runServe(ctx context.Context, cfg config.Config, dev bool) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("pushq serving", "version", version.Version, "listen", cfg.Listen, "db", st.Dialect())
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("pushq serving", "version", version.Version, "listen", ln.Addr().String(), "db", st.Dialect())
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -192,14 +203,30 @@ func runServe(ctx context.Context, cfg config.Config, dev bool) error {
 		return err
 	case <-ctx.Done():
 	}
+	// A second SIGINT/SIGTERM now kills the process instead of waiting.
+	stop()
 
-	logger.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Dispatcher.DrainTimeout+5*time.Second)
+	// Shutdown order matters. During a rolling deploy the proxy keeps sending
+	// requests to this instance until the process exits, so the API must keep
+	// serving while in-flight deliveries drain. Closing the listener first
+	// turned every request routed here during the drain into a 502.
+	logger.Info("shutting down: draining deliveries; the API keeps serving until they finish",
+		"drain_timeout", cfg.Dispatcher.DrainTimeout)
+	draining.Store(true) // /readyz answers 503 from now on
+	disp.Stop()          // stops claiming, releases leadership, waits for in-flight deliveries
+
+	logger.Info("deliveries drained; closing the API")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
-	disp.Stop()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("API shutdown did not finish cleanly", "err", err)
+	}
 	return nil
 }
+
+// httpShutdownTimeout bounds how long open API requests may take to finish
+// once deliveries have drained.
+const httpShutdownTimeout = 10 * time.Second
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
