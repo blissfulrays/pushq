@@ -11,8 +11,11 @@ rate limits, concurrency caps, and Cloud Tasks-compatible retries.
 - Works with `IHttpClientFactory`: pass your own `HttpClient`.
 - Errors surface as `PushqException` with the server's problem+json `Code`,
   `Status` and `Detail`.
+- Retries failures caused by pushq or the network automatically, without
+  ever enqueuing a task twice (see [Retries](#retries)).
 - `Webhooks` verifies deliveries signed with a queue's signing secret
-  (Standard Webhooks, constant-time).
+  (Standard Webhooks, constant-time). Every failure, including a malformed
+  `whsec_` secret, is a `WebhookVerificationException`.
 
 ## Install
 
@@ -68,6 +71,14 @@ Queue names can contain `/` to group queues: `user/instagram` is the queue
 ```csharp
 await pushq.UpsertQueueAsync("user/instagram", new QueueConfig { Target = new Target { BaseUrl = "https://ig.example.com" } });
 var inFolder = await pushq.ListQueuesAsync(new ListQueuesOptions { NamePrefix = "user/" });
+
+// Only paused queues, each with its number of unfinished tasks.
+var paused = await pushq.ListQueuesAsync(new ListQueuesOptions { State = QueueState.Paused, TaskCounts = true });
+foreach (var pq in paused.Items) Console.WriteLine($"{pq.Name}: {pq.TaskCount}");
+
+// How many queues are running, paused and disabled (optionally in one folder).
+QueueCounts counts = await pushq.CountQueuesAsync("user/");
+Console.WriteLine($"{counts.Running}/{counts.Total} running");
 ```
 
 ### Rate-limited downstream APIs
@@ -143,11 +154,62 @@ try
 {
     await pushq.CreateTaskAsync("emails", new TaskCreate { TaskId = "welcome-user-42", Path = "/send" });
 }
-catch (PushqException e) when (e.Code == "already_exists")
+catch (PushqException e) when (e.IsCode("already_exists"))
 {
     // Already enqueued: safe to ignore.
 }
 ```
+
+Setting both fields of a pair (`Body`/`JsonBody`, `Url`/`Path`,
+`ScheduleTime`/`Delay`, `ExpiresAt`/`ExpireAfter`) throws `ArgumentException`
+before anything is sent.
+
+### Retries
+
+The client retries calls that fail because of pushq or the network, so a
+deploy or a brief outage doesn't surface as an error in your app:
+
+- connection errors (refused, reset, DNS, TLS) and per-attempt timeouts;
+- `502`, `503` and `504`, and `500` on calls that are safe to repeat;
+- `429`, waiting for `Retry-After` when the server sends one.
+
+Other `4xx` responses are never retried. Waits use exponential backoff with
+full jitter (up to 0.5s, 1s, 2s, … capped at 10s), and a call gives up when
+the next attempt would start more than 30 seconds after the first. It then
+throws the last error, exactly as it would have without retries. Cancelling
+the `CancellationToken` stops retrying at once.
+
+Retrying never enqueues a task twice. `CreateTaskAsync` and
+`CreateTasksAsync` give every task without a `TaskId` a fresh UUIDv7 before
+the first attempt (your `TaskCreate` is not modified; the ID is on the
+returned task) and send the same ID on every attempt. If an attempt whose
+response was lost had already created the task, the retry gets
+`already_exists` and the client returns the existing task instead.
+`CreateQueueAsync` does the same for queues, and a delete that finds the
+resource already gone after a failed attempt succeeds.
+
+`PurgeQueueAsync` and `RunTaskAsync` are not idempotent, so they are retried
+only when the request can't have reached pushq (connection refused, DNS
+failure) or got a `429`.
+
+Tune or turn off retries for the whole client (there is no per-call
+setting):
+
+```csharp
+using var pushq = new PushqClient(new PushqClientOptions
+{
+    ApiKey = apiKey,
+    Retry = new RetryOptions
+    {
+        MaxElapsed = TimeSpan.FromSeconds(10),       // total budget per call; TimeSpan.Zero disables
+        InitialDelay = TimeSpan.FromMilliseconds(200),
+        MaxDelay = TimeSpan.FromSeconds(5),
+    },
+    // Retry = RetryOptions.None,                  // one attempt per call, as before
+});
+```
+
+`Timeout` (or your own `HttpClient`'s timeout) applies to each attempt.
 
 ### With IHttpClientFactory
 

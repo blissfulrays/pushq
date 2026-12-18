@@ -1,6 +1,9 @@
 package pushq
 
-import "time"
+import (
+	"encoding/base64"
+	"time"
+)
 
 // RateLimits mirrors GCP Cloud Tasks queue rate limits. Nil fields = server
 // defaults.
@@ -106,6 +109,15 @@ type Target struct {
 	SigningSecret string `json:"-"`
 	// ClearSigningSecret sends an explicit empty secret.
 	ClearSigningSecret bool `json:"-"`
+	// ClearBaseURL sends an explicit empty base_url, removing the queue's
+	// base URL on PatchQueue (an empty BaseURL leaves it unchanged).
+	ClearBaseURL bool `json:"-"`
+	// ClearMethod sends an explicit empty method, so tasks use the default
+	// (POST) on PatchQueue.
+	ClearMethod bool `json:"-"`
+	// ClearHeaders sends an empty headers object, removing all header
+	// overrides on PatchQueue (nil/empty Headers leaves them unchanged).
+	ClearHeaders bool `json:"-"`
 }
 
 type QueueConfig struct {
@@ -113,6 +125,10 @@ type QueueConfig struct {
 	Retry           *Retry      `json:"retry,omitempty"`
 	Target          *Target     `json:"target,omitempty"`
 	DeadLetterQueue string      `json:"dead_letter_queue,omitempty"`
+	// ClearDeadLetterQueue sends an explicit empty dead_letter_queue,
+	// removing it on PatchQueue (an empty DeadLetterQueue leaves it
+	// unchanged).
+	ClearDeadLetterQueue bool `json:"-"`
 	// RateLimitOverride sets a temporary rate. PatchQueue only: UpsertQueue,
 	// CreateQueue and the create-queue options return an error if it (or
 	// ClearRateLimitOverride) is set. Nil leaves the current override
@@ -173,6 +189,17 @@ type Queue struct {
 	// LastCooldown is the response that set the current or most recent
 	// cooldown; nil if the queue never had one.
 	LastCooldown *Cooldown `json:"last_cooldown"`
+	// TaskCount is the queue's unfinished (pending, scheduled or running)
+	// tasks. Set only by ListQueues with ListQueuesParams.TaskCounts.
+	TaskCount *int64 `json:"task_count,omitempty"`
+}
+
+// QueueCounts is how many queues are in each run state (CountQueues).
+type QueueCounts struct {
+	Total    int64 `json:"total"`
+	Running  int64 `json:"running"`
+	Paused   int64 `json:"paused"`
+	Disabled int64 `json:"disabled"`
 }
 
 type QueueStats struct {
@@ -259,6 +286,15 @@ type Task struct {
 	RetryAfterRetries int `json:"retry_after_retries"`
 }
 
+// Body decodes BodyBase64 (set by GetTaskFull and the "full" list view). It
+// returns nil when the task has no body or the view didn't include it.
+func (t *Task) Body() ([]byte, error) {
+	if t.BodyBase64 == "" {
+		return nil, nil
+	}
+	return base64.StdEncoding.DecodeString(t.BodyBase64)
+}
+
 type Attempt struct {
 	Number         int        `json:"number"`
 	DispatchTime   time.Time  `json:"dispatch_time"`
@@ -289,6 +325,10 @@ type ListTasksParams struct {
 
 type ListQueuesParams struct {
 	NamePrefix string
+	// State filters by run state: "running", "paused" or "disabled".
+	State string
+	// TaskCounts fills each Queue's TaskCount.
+	TaskCounts bool
 	PageSize   int
 	PageToken  string
 }

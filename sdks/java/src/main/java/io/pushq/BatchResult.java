@@ -20,6 +20,11 @@ public final class BatchResult {
     public BatchResult() {
     }
 
+    BatchResult(int index, Task task) {
+        this.index = index;
+        this.task = task;
+    }
+
     /** Position of this item in the submitted batch. */
     public int getIndex() {
         return index;

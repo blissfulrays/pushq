@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -30,6 +32,9 @@ namespace Pushq
         public string Code { get; }
         /// <summary>Human-readable detail from the server.</summary>
         public string Detail { get; }
+
+        /// <summary>Whether <see cref="Code"/> is <paramref name="code"/>, e.g. <c>ex.IsCode("already_exists")</c>.</summary>
+        public bool IsCode(string code) => string.Equals(Code, code, StringComparison.Ordinal);
     }
 
     /// <summary>Options for <see cref="PushqClient"/>.</summary>
@@ -42,7 +47,7 @@ namespace Pushq
         public string BaseUrl { get; set; } = PushqClient.DefaultBaseUrl;
         /// <summary>API key sent as a bearer token. Null against an unauthenticated dev server.</summary>
         public string? ApiKey { get; set; }
-        /// <summary>Per-request timeout. Default 30 seconds. Ignored when <see cref="HttpClient"/> is supplied.</summary>
+        /// <summary>Timeout of each attempt (see <see cref="Retry"/>). Default 30 seconds. Ignored when <see cref="HttpClient"/> is supplied.</summary>
         public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
         /// <summary>
         /// HttpClient to use (e.g. from IHttpClientFactory). The client does not
@@ -57,6 +62,11 @@ namespace Pushq
         /// endpoint expects.
         /// </summary>
         public JsonSerializerOptions? JsonBodySerializerOptions { get; set; }
+        /// <summary>
+        /// Automatic retries of failures caused by pushq or the network. On by default
+        /// (30 second budget per call). <see cref="RetryOptions.None"/> or null disables them.
+        /// </summary>
+        public RetryOptions? Retry { get; set; } = new RetryOptions();
     }
 
     /// <summary>
@@ -81,6 +91,7 @@ namespace Pushq
         private readonly string _base;
         private readonly string? _apiKey;
         private readonly JsonSerializerOptions _bodyOptions;
+        private readonly RetryOptions? _retry; // null: retries disabled
 
         /// <summary>The hosted pushq API, used when no base URL is given.</summary>
         public const string DefaultBaseUrl = "https://api.pushqueue.dev";
@@ -101,6 +112,8 @@ namespace Pushq
             _base = (string.IsNullOrWhiteSpace(options.BaseUrl) ? DefaultBaseUrl : options.BaseUrl.Trim()).TrimEnd('/');
             _apiKey = options.ApiKey;
             _bodyOptions = options.JsonBodySerializerOptions ?? Wire.DefaultBodyOptions;
+            var retry = options.Retry?.Snapshot();
+            _retry = retry != null && retry.MaxElapsed > TimeSpan.Zero ? retry : null;
             if (options.HttpClient != null)
             {
                 _http = options.HttpClient;
@@ -118,12 +131,22 @@ namespace Pushq
         public Task<Queue> UpsertQueueAsync(string name, QueueConfig? config = null, CancellationToken ct = default)
             => SendAsync<Queue>(HttpMethod.Put, QueuePath(name), Wire.QueueConfig(config ?? new QueueConfig(), null), ct);
 
-        /// <summary>Creates a queue; throws <see cref="PushqException"/> with code already_exists if it exists.</summary>
-        public Task<Queue> CreateQueueAsync(string name, QueueConfig? config = null, CancellationToken ct = default)
+        /// <summary>
+        /// Creates a queue; throws <see cref="PushqException"/> with code already_exists if it exists.
+        /// If an earlier attempt of this call created it before failing, the queue is returned.
+        /// </summary>
+        public async Task<Queue> CreateQueueAsync(string name, QueueConfig? config = null, CancellationToken ct = default)
         {
+            var path = QueuePath(name);
             var body = Wire.QueueConfig(config ?? new QueueConfig(), null);
             body["name"] = name;
-            return SendAsync<Queue>(HttpMethod.Post, "/v1/queues", body, ct);
+            var reply = await ExecuteAsync(HttpMethod.Post, "/v1/queues", Serialize(body), RetryClass.Safe, ct).ConfigureAwait(false);
+            if (IsAlreadyExistsAfterRetry(reply))
+            {
+                var existing = await TryGetAsync<Queue>(path, ct).ConfigureAwait(false);
+                if (existing != null) return existing;
+            }
+            return Parse<Queue>(reply);
         }
 
         /// <summary>Gets a queue.</summary>
@@ -146,14 +169,23 @@ namespace Pushq
             var o = options ?? new ListQueuesOptions();
             var w = await SendAsync<QueueList>(HttpMethod.Get, "/v1/queues" + Query(
                 ("name_prefix", o.NamePrefix),
+                ("state", o.State == null ? null : Wire.Lower(o.State.Value)),
+                ("task_counts", o.TaskCounts ? "true" : null),
                 ("page_size", o.PageSize?.ToString(CultureInfo.InvariantCulture)),
                 ("page_token", o.PageToken)), null, ct).ConfigureAwait(false);
             return new Page<Queue>(w.Queues ?? new List<Queue>(), w.NextPageToken);
         }
 
+        /// <summary>
+        /// Counts queues by run state, optionally only names starting with <paramref name="namePrefix"/>
+        /// (e.g. "user/" for a folder). Needs the same access as <see cref="ListQueuesAsync"/>.
+        /// </summary>
+        public Task<QueueCounts> CountQueuesAsync(string? namePrefix = null, CancellationToken ct = default)
+            => SendAsync<QueueCounts>(HttpMethod.Get, "/v1/queues:count" + Query(("name_prefix", namePrefix)), null, ct);
+
         /// <summary>Deletes a queue and every task in it. Needs permission to delete queues.</summary>
         public Task DeleteQueueAsync(string name, CancellationToken ct = default)
-            => SendAsync<object>(HttpMethod.Delete, QueuePath(name), null, ct);
+            => DeleteAsync(QueuePath(name), ct);
 
         /// <summary>Pauses dispatch (tasks are still accepted).</summary>
         public Task<Queue> PauseQueueAsync(string name, CancellationToken ct = default)
@@ -163,9 +195,12 @@ namespace Pushq
         public Task<Queue> ResumeQueueAsync(string name, CancellationToken ct = default)
             => SendAsync<Queue>(HttpMethod.Post, QueuePath(name) + ":resume", null, ct);
 
-        /// <summary>Deletes every task created up to now (task IDs become reusable).</summary>
+        /// <summary>
+        /// Deletes every task created up to now (task IDs become reusable). Retried only when the
+        /// request can't have reached the server (connection refused, DNS failure) or on 429.
+        /// </summary>
         public Task<Queue> PurgeQueueAsync(string name, CancellationToken ct = default)
-            => SendAsync<Queue>(HttpMethod.Post, QueuePath(name) + ":purge", null, ct);
+            => SendAsync<Queue>(HttpMethod.Post, QueuePath(name) + ":purge", null, ct, RetryClass.NotSent);
 
         /// <summary>Gets live statistics, optionally only for task IDs starting with <paramref name="idPrefix"/>.</summary>
         public Task<QueueStats> GetQueueStatsAsync(string name, string? idPrefix = null, CancellationToken ct = default)
@@ -173,9 +208,24 @@ namespace Pushq
 
         // --- tasks ---
 
-        /// <summary>Enqueues a task. Throws already_exists when <see cref="TaskCreate.TaskId"/> was used recently.</summary>
-        public Task<PushqTask> CreateTaskAsync(string queue, TaskCreate task, CancellationToken ct = default)
-            => SendAsync<PushqTask>(HttpMethod.Post, QueuePath(queue) + "/tasks", Wire.TaskCreate(task, _bodyOptions), ct);
+        /// <summary>
+        /// Enqueues a task. Throws already_exists when <see cref="TaskCreate.TaskId"/> was used recently.
+        /// With retries on, a missing TaskId is filled with a new UUIDv7 (on the wire only; the
+        /// <paramref name="task"/> object is not changed) so a retried call can't create a duplicate.
+        /// </summary>
+        public async Task<PushqTask> CreateTaskAsync(string queue, TaskCreate task, CancellationToken ct = default)
+        {
+            var path = QueuePath(queue) + "/tasks";
+            var wire = Wire.TaskCreate(task, _bodyOptions, NewTaskId());
+            var reply = await ExecuteAsync(HttpMethod.Post, path, Serialize(wire), RetryClass.Safe, ct).ConfigureAwait(false);
+            // An earlier attempt created the task but its response was lost.
+            if (IsAlreadyExistsAfterRetry(reply) && wire.TryGetValue("task_id", out var id) && id is string s && s.Length > 0)
+            {
+                var existing = await TryGetAsync<PushqTask>(TaskPath(queue, s), ct).ConfigureAwait(false);
+                if (existing != null) return existing;
+            }
+            return Parse<PushqTask>(reply);
+        }
 
         /// <summary>Enqueues up to 500 tasks. Not atomic: each item succeeds or fails on its own.</summary>
         public Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, CancellationToken ct = default)
@@ -191,10 +241,32 @@ namespace Pushq
             var list = tasks.ToList();
             if (list.Any(t => t?.CreateQueue != null))
                 throw new ArgumentException("pushq: pass createQueue to CreateTasksAsync, not on a task");
-            var body = new Dictionary<string, object?> { ["tasks"] = list.Select(t => Wire.TaskCreate(t, _bodyOptions)).ToList() };
+            var items = list.Select(t => Wire.TaskCreate(t, _bodyOptions, NewTaskId())).ToList();
+            var body = new Dictionary<string, object?> { ["tasks"] = items };
             if (createQueue != null) body["create_queue"] = Wire.QueueConfig(createQueue, null);
-            var w = await SendAsync<BatchResponse>(HttpMethod.Post, QueuePath(queue) + "/tasks:batch", body, ct).ConfigureAwait(false);
-            return w.Results ?? new List<BatchResult>();
+            var reply = await ExecuteAsync(HttpMethod.Post, QueuePath(queue) + "/tasks:batch", Serialize(body), RetryClass.Safe, ct).ConfigureAwait(false);
+            var results = Parse<BatchResponse>(reply).Results ?? new List<BatchResult>();
+            if (reply.EarlierAttemptMayHaveRun)
+            {
+                // Items an earlier, failed attempt already created come back as
+                // already_exists: report them as the tasks they are. Only an ID's
+                // first occurrence: a repeat within the batch is a real duplicate.
+                var firstIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+                for (var i = items.Count - 1; i >= 0; i--)
+                {
+                    if (items[i].TryGetValue("task_id", out var v) && v is string sid && sid.Length > 0) firstIndex[sid] = i;
+                }
+                for (var i = 0; i < results.Count; i++)
+                {
+                    var r = results[i];
+                    if (r.Error?.Code != "already_exists" || r.Index < 0 || r.Index >= items.Count) continue;
+                    if (!(items[r.Index].TryGetValue("task_id", out var id) && id is string s && s.Length > 0)) continue;
+                    if (firstIndex[s] != r.Index) continue;
+                    var existing = await TryGetAsync<PushqTask>(TaskPath(queue, s), ct).ConfigureAwait(false);
+                    if (existing != null) results[i] = new BatchResult { Index = r.Index, Task = existing };
+                }
+            }
+            return results;
         }
 
         /// <summary>Gets a task.</summary>
@@ -217,11 +289,14 @@ namespace Pushq
 
         /// <summary>Deletes a task; its ID stays reserved for the dedup window.</summary>
         public Task DeleteTaskAsync(string queue, string id, CancellationToken ct = default)
-            => SendAsync<object>(HttpMethod.Delete, TaskPath(queue, id), null, ct);
+            => DeleteAsync(TaskPath(queue, id), ct);
 
-        /// <summary>Dispatches a task now, bypassing rate limits and the paused state.</summary>
+        /// <summary>
+        /// Dispatches a task now, bypassing rate limits and the paused state. Retried only when the
+        /// request can't have reached the server (connection refused, DNS failure) or on 429.
+        /// </summary>
         public Task<PushqTask> RunTaskAsync(string queue, string id, CancellationToken ct = default)
-            => SendAsync<PushqTask>(HttpMethod.Post, TaskPath(queue, id) + ":run", null, ct);
+            => SendAsync<PushqTask>(HttpMethod.Post, TaskPath(queue, id) + ":run", null, ct, RetryClass.NotSent);
 
         /// <summary>Lists a task's delivery attempts, newest first.</summary>
         public async Task<IReadOnlyList<Attempt>> ListAttemptsAsync(string queue, string id, CancellationToken ct = default)
@@ -253,25 +328,124 @@ namespace Pushq
             return parts.Count == 0 ? "" : "?" + string.Join("&", parts);
         }
 
-        private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct)
-        {
-            using var req = new HttpRequestMessage(method, _base + path);
-            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            if (!string.IsNullOrEmpty(_apiKey))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
-            if (body != null)
-                req.Content = new StringContent(JsonSerializer.Serialize(body, Json.Options), Encoding.UTF8, "application/json");
+        private Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct, RetryClass cls = RetryClass.Safe)
+            => SendJsonAsync<T>(method, path, body == null ? null : Serialize(body), cls, ct);
 
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            var text = resp.Content == null ? "" : await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-                throw ToException(resp.StatusCode, text);
-            if (resp.StatusCode == HttpStatusCode.NoContent || text.Length == 0)
-                return default!;
-            return JsonSerializer.Deserialize<T>(text, Json.Options)!;
+        private async Task<T> SendJsonAsync<T>(HttpMethod method, string path, string? json, RetryClass cls, CancellationToken ct)
+            => Parse<T>(await ExecuteAsync(method, path, json, cls, ct).ConfigureAwait(false));
+
+        private async Task DeleteAsync(string path, CancellationToken ct)
+        {
+            var reply = await ExecuteAsync(HttpMethod.Delete, path, null, RetryClass.Safe, ct).ConfigureAwait(false);
+            // A 404 after an attempt that may have reached pushq means that attempt deleted it.
+            if (reply.EarlierAttemptMayHaveRun && reply.Status == 404) return;
+            Parse<object>(reply);
         }
 
-        private static PushqException ToException(HttpStatusCode status, string text)
+        // A fresh task ID for tasks without one, so retries are idempotent. Only
+        // when retries are on: otherwise the server picks the ID as before.
+        private string? NewTaskId() => _retry == null ? null : Uuid7.NewString();
+
+        private static string Serialize(object body) => JsonSerializer.Serialize(body, Json.Options);
+
+        private static bool IsAlreadyExistsAfterRetry(Reply reply)
+            => reply.EarlierAttemptMayHaveRun && reply.Status == 409 && ToException(reply.Status, reply.Text).IsCode("already_exists");
+
+        // GETs a resource after a lost create response; null if that fails too.
+        private async Task<T?> TryGetAsync<T>(string path, CancellationToken ct) where T : class
+        {
+            try
+            {
+                var r = await ExecuteAsync(HttpMethod.Get, path, null, RetryClass.Safe, ct).ConfigureAwait(false);
+                return r.IsSuccess ? Parse<T>(r) : null;
+            }
+            catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                return null;
+            }
+        }
+
+        private sealed class Reply
+        {
+            public Reply(int status, string text, bool earlierAttemptMayHaveRun)
+            {
+                Status = status;
+                Text = text;
+                EarlierAttemptMayHaveRun = earlierAttemptMayHaveRun;
+            }
+
+            public int Status { get; }
+            public string Text { get; }
+            // An earlier, failed attempt may have reached pushq (it wasn't refused,
+            // a DNS failure or a 429), so it may have done the work: a 409/404 now
+            // can be that attempt's doing rather than a real conflict.
+            public bool EarlierAttemptMayHaveRun { get; }
+            public bool IsSuccess => Status >= 200 && Status < 300;
+        }
+
+        // Sends the request, retrying per _retry and cls. Returns the final HTTP
+        // response (success or not), or rethrows the last transport exception.
+        private async Task<Reply> ExecuteAsync(HttpMethod method, string path, string? json, RetryClass cls, CancellationToken ct)
+        {
+            var clock = Stopwatch.StartNew();
+            var mayHaveRun = false;
+            for (var attempt = 1; ; attempt++)
+            {
+                Reply? reply = null;
+                ExceptionDispatchInfo? error = null;
+                TimeSpan? retryAfter = null;
+                bool retryable, notRun;
+                try
+                {
+                    using var req = new HttpRequestMessage(method, _base + path);
+                    req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                    if (!string.IsNullOrEmpty(_apiKey))
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+                    if (json != null)
+                        req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+
+                    using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                    var text = resp.Content == null ? "" : await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    var status = (int)resp.StatusCode;
+                    reply = new Reply(status, text, mayHaveRun);
+                    if (reply.IsSuccess) return reply;
+                    retryable = RetryPolicy.RetryableStatus(status, cls);
+                    notRun = status == 429;
+                    if (status == 429 || status == 503)
+                        retryAfter = RetryPolicy.RetryAfter(resp.Headers.RetryAfter, DateTimeOffset.UtcNow);
+                }
+                catch (Exception e) when (RetryPolicy.IsTransport(e, ct))
+                {
+                    error = ExceptionDispatchInfo.Capture(e);
+                    notRun = RetryPolicy.DefinitelyNotSent(e);
+                    retryable = cls == RetryClass.Safe || notRun;
+                }
+
+                if (retryable && _retry != null)
+                {
+                    var delay = retryAfter ?? RetryPolicy.Backoff(_retry, attempt - 1);
+                    if (clock.Elapsed + delay <= _retry.MaxElapsed)
+                    {
+                        mayHaveRun |= !notRun;
+                        await Task.Delay(delay, ct).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+                error?.Throw();
+                return reply!;
+            }
+        }
+
+        private static T Parse<T>(Reply reply)
+        {
+            if (!reply.IsSuccess)
+                throw ToException(reply.Status, reply.Text);
+            if (reply.Status == (int)HttpStatusCode.NoContent || reply.Text.Length == 0)
+                return default!;
+            return JsonSerializer.Deserialize<T>(reply.Text, Json.Options)!;
+        }
+
+        private static PushqException ToException(int status, string text)
         {
             Problem? p = null;
             try
@@ -283,7 +457,7 @@ namespace Pushq
                 // not problem+json (e.g. a proxy error page)
             }
             var detail = p?.Detail ?? p?.Title ?? (text.Length > 200 ? text.Substring(0, 200) : text);
-            return new PushqException((int)status, p?.Code ?? "internal", detail);
+            return new PushqException(status, p?.Code ?? "internal", detail);
         }
 
         /// <summary>Disposes the HttpClient if this client created it.</summary>
@@ -356,18 +530,23 @@ namespace Pushq
 
         internal static readonly JsonSerializerOptions DefaultBodyOptions = new JsonSerializerOptions();
 
-        internal static Dictionary<string, object?> TaskCreate(TaskCreate t, JsonSerializerOptions bodyOptions)
+        // generatedId is used when t has no TaskId (null: send none, as before).
+        internal static Dictionary<string, object?> TaskCreate(TaskCreate t, JsonSerializerOptions bodyOptions, string? generatedId = null)
         {
             if (t == null) throw new ArgumentNullException(nameof(t));
             if (t.Body != null && t.JsonBody != null)
                 throw new ArgumentException("pushq: set Body or JsonBody, not both");
+            if (t.Url != null && t.Path != null)
+                throw new ArgumentException("pushq: set Url or Path, not both");
             if (t.ScheduleTime != null && t.Delay != null)
                 throw new ArgumentException("pushq: set ScheduleTime or Delay, not both");
             if (t.ExpiresAt != null && t.ExpireAfter != null)
                 throw new ArgumentException("pushq: set ExpiresAt or ExpireAfter, not both");
 
             var w = new Dictionary<string, object?>();
-            if (t.TaskId != null) w["task_id"] = t.TaskId;
+            if (!string.IsNullOrEmpty(t.TaskId)) w["task_id"] = t.TaskId;
+            else if (generatedId != null) w["task_id"] = generatedId;
+            else if (t.TaskId != null) w["task_id"] = t.TaskId;
             if (t.Url != null) w["url"] = t.Url;
             if (t.Path != null) w["path"] = t.Path;
             if (t.Method != null) w["method"] = t.Method;

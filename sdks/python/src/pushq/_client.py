@@ -1,15 +1,17 @@
 """Sync and async pushq clients on httpx."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import dataclasses
 import enum
 import json
+import time as _time
 import uuid
 from collections.abc import Mapping
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 import httpx
@@ -20,6 +22,7 @@ from ._models import (
     Page,
     Queue,
     QueueConfig,
+    QueueCounts,
     QueueStats,
     RateLimitOverride,
     RateLimits,
@@ -28,6 +31,18 @@ from ._models import (
     Task,
     _iso,
     _prune,
+)
+from ._retry import (
+    DEFAULT_RETRY,
+    SAFE,
+    UNSENT,
+    Budget,
+    RetryConfig,
+    not_sent,
+    retry_after,
+    retryable_exception,
+    retryable_status,
+    uuid7,
 )
 
 
@@ -66,10 +81,12 @@ class PushqError(Exception):
         self.code = code
         self.detail = detail
 
+    def is_code(self, code: str) -> bool:
+        """True when the error's code is ``code`` (e.g. ``"already_exists"``)."""
+        return self.code == code
 
-def _raise_for(resp: httpx.Response) -> None:
-    if resp.is_success:
-        return
+
+def _error_for(resp: httpx.Response) -> PushqError:
     code, detail = "internal", resp.text[:200]
     try:
         body = resp.json()
@@ -77,7 +94,24 @@ def _raise_for(resp: httpx.Response) -> None:
         detail = body.get("detail") or body.get("title") or detail
     except Exception:
         pass
-    raise PushqError(resp.status_code, code, detail)
+    return PushqError(resp.status_code, code, detail)
+
+
+def _raise_for(resp: httpx.Response) -> None:
+    if resp.is_success:
+        return
+    raise _error_for(resp)
+
+
+def _decode(resp: httpx.Response) -> Any:
+    _raise_for(resp)
+    if resp.status_code == 204 or not resp.content:
+        return None
+    return resp.json()
+
+
+def _is(resp: httpx.Response, status: int, code: str) -> bool:
+    return resp.status_code == status and _error_for(resp).is_code(code)
 
 
 def _queue_config_wire(
@@ -180,6 +214,10 @@ def _task_create_wire(
 ) -> Dict[str, Any]:
     if body is not None and json_body is not None:
         raise ValueError("pushq: provide body or json_body, not both")
+    if url is not None and path is not None:
+        raise ValueError("pushq: provide url or path, not both")
+    if schedule_time is not None and delay_seconds is not None:
+        raise ValueError("pushq: provide schedule_time or delay_seconds, not both")
     if expires_at is not None and expire_after_seconds is not None:
         raise ValueError("pushq: provide expires_at or expire_after_seconds, not both")
     return _prune(
@@ -229,7 +267,83 @@ def _batch_wire(tasks: Iterable[Dict[str, Any]],
     return _prune(tasks=wire, create_queue=_create_queue_wire(create_queue))
 
 
-class Pushq:
+
+
+def _check_retry(retry: Optional[RetryConfig]) -> Optional[RetryConfig]:
+    if retry is not None and not isinstance(retry, RetryConfig):
+        raise TypeError(
+            "pushq: retry must be a RetryConfig or None (a task's delivery retries "
+            "are set per queue or with create_task(retry=Retry(...)))"
+        )
+    return retry
+
+
+def _fill_task_ids(tasks: List[Dict[str, Any]]) -> None:
+    """Give every task without an id a UUIDv7, so a retried create is
+    deduplicated by the server instead of enqueuing twice."""
+    for t in tasks:
+        if not t.get("task_id"):
+            t["task_id"] = uuid7()
+
+
+def _batch_conflicts(results: List[BatchResult], tasks: List[Dict[str, Any]]) -> List[BatchResult]:
+    """Results that failed with already_exists on a retried batch whose
+    earlier attempt may have created them. Only the first item with a given
+    task_id counts: a later duplicate inside the batch is a genuine error."""
+    first: Dict[str, int] = {}
+    for i, t in enumerate(tasks):
+        first.setdefault(t.get("task_id") or "", i)
+    return [
+        r for r in results
+        if r.error is not None and r.error.code == "already_exists"
+        and 0 <= r.index < len(tasks) and first.get(tasks[r.index].get("task_id") or "") == r.index
+    ]
+
+
+class _Common:
+    """Construction and request plumbing shared by Pushq and AsyncPushq."""
+
+    _http: Any
+
+    def _setup(
+        self,
+        base_url: Optional[str],
+        api_key: Optional[str],
+        timeout: Union[float, None, _Unset],
+        client: Any,
+        retry: Optional[RetryConfig],
+        factory: Any,
+    ) -> None:
+        self._retry = _check_retry(retry)
+        auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._kw: Dict[str, Any] = {}
+        self._prefix = ""
+        if client is None:
+            self._http = factory(
+                base_url=_base(base_url), headers=auth,
+                timeout=30.0 if timeout is UNSET else timeout,
+            )
+            return
+        # An injected client keeps its own settings, except for what was
+        # passed here explicitly, which is applied to every request.
+        self._http = client
+        if base_url is not None and base_url.strip():
+            self._prefix = _base(base_url)
+        elif not str(client.base_url).strip():
+            self._prefix = DEFAULT_BASE_URL
+        if auth:
+            self._kw["headers"] = auth
+        if timeout is not UNSET:
+            self._kw["timeout"] = timeout
+
+    def _retrying(self, retry: bool) -> bool:
+        return retry and self._retry is not None and self._retry.enabled
+
+    def _budget(self, retry: bool) -> Budget:
+        return Budget(self._retry if retry else None)
+
+
+class Pushq(_Common):
     """Synchronous client.
 
     >>> pq = Pushq(api_key="pq_...")  # hosted API; or Pushq("http://localhost:8080", ...)
@@ -237,6 +351,13 @@ class Pushq:
     >>> pq.create_task("account-42", path="/hooks/send", json_body={"user": 1},  # or a Pydantic model
     ...                delay_seconds=3600, task_id="follow_up_abc",
     ...                retry=Retry(max_attempts=3))
+
+    Requests that fail because of pushq or the network (connection errors,
+    timeouts, 5xx, 429) are retried for up to 30 seconds; pass
+    ``retry=RetryConfig(...)`` to tune that or ``retry=None`` to turn it off.
+    ``timeout`` (default 30s) applies to each attempt. With an injected
+    ``client``, its own base URL and timeout are used unless ``base_url`` or
+    ``timeout`` is passed here too.
     """
 
     def __init__(
@@ -244,13 +365,11 @@ class Pushq:
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         *,
-        timeout: float = 30.0,
+        timeout: Union[float, None, _Unset] = UNSET,
         client: Optional[httpx.Client] = None,
+        retry: Optional[RetryConfig] = DEFAULT_RETRY,
     ):
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        self._http = client or httpx.Client(
-            base_url=_base(base_url), headers=headers, timeout=timeout
-        )
+        self._setup(base_url, api_key, timeout, client, retry, httpx.Client)
 
     def close(self) -> None:
         self._http.close()
@@ -261,12 +380,41 @@ class Pushq:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def _req(self, method: str, path: str, json: Any = None, params: Any = None) -> Any:
-        resp = self._http.request(method, path, json=json, params=params)
-        _raise_for(resp)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return resp.json()
+    def _send(
+        self, method: str, path: str, *, json: Any = None, params: Any = None,
+        kind: str = SAFE, retry: bool = True,
+    ) -> Tuple[httpx.Response, bool]:
+        """Send with retries. Returns the final response (maybe an error
+        response) and whether an earlier attempt may have reached the server
+        (failed with something other than refused/DNS/429), in which case a
+        409/404 can be that attempt's doing. Raises the last transport error
+        when giving up on one."""
+        budget = self._budget(retry)
+        retries = 0
+        reached = False  # an earlier, retried attempt may have reached pushq
+        while True:
+            try:
+                resp = self._http.request(method, self._prefix + path, json=json, params=params, **self._kw)
+            except httpx.TransportError as exc:
+                delay = budget.delay(retries, None) if retryable_exception(exc, kind) else None
+                if delay is None:
+                    raise
+                reached = reached or not not_sent(exc)
+                retries += 1
+                _time.sleep(delay)
+                continue
+            if resp.is_success or not retryable_status(resp.status_code, kind):
+                return resp, reached
+            delay = budget.delay(retries, retry_after(resp))
+            if delay is None:
+                return resp, reached
+            reached = reached or resp.status_code != 429
+            retries += 1
+            _time.sleep(delay)
+
+    def _req(self, method: str, path: str, json: Any = None, params: Any = None, kind: str = SAFE) -> Any:
+        resp, _ = self._send(method, path, json=json, params=params, kind=kind)
+        return _decode(resp)
 
     # --- queues ---
 
@@ -284,13 +432,26 @@ class Pushq:
         wire = _queue_config_wire(rate_limits, retry, target, dead_letter_queue)
         return Queue.from_wire(self._req("PUT", f"/v1/queues/{_seg(name)}", json=wire))
 
-    def create_queue(self, name: str, **kwargs: Any) -> Queue:
-        wire = _queue_config_wire(
-            kwargs.get("rate_limits"), kwargs.get("retry"), kwargs.get("target"),
-            kwargs.get("dead_letter_queue"),
-        )
+    def create_queue(
+        self,
+        name: str,
+        *,
+        rate_limits: Optional[RateLimits] = None,
+        retry: Optional[Retry] = None,
+        target: Optional[Target] = None,
+        dead_letter_queue: Optional[str] = None,
+    ) -> Queue:
+        """Create a queue; fails with ``already_exists`` if the name is taken
+        (use ``upsert_queue`` to create-or-update)."""
+        wire = _queue_config_wire(rate_limits, retry, target, dead_letter_queue)
         wire["name"] = name
-        return Queue.from_wire(self._req("POST", "/v1/queues", json=wire))
+        resp, reached = self._send("POST", "/v1/queues", json=wire)
+        if reached and _is(resp, 409, "already_exists"):
+            try:  # an earlier attempt created it
+                return self.get_queue(name)
+            except (PushqError, httpx.TransportError):
+                pass
+        return Queue.from_wire(_decode(resp))
 
     def get_queue(self, name: str) -> Queue:
         return Queue.from_wire(self._req("GET", f"/v1/queues/{_seg(name)}"))
@@ -318,18 +479,32 @@ class Pushq:
         self,
         *,
         name_prefix: Optional[str] = None,
+        state: Optional[str] = None,
+        task_counts: bool = False,
         page_size: Optional[int] = None,
         page_token: Optional[str] = None,
     ) -> Page:
+        """List queues, optionally only those in ``state`` ("running",
+        "paused" or "disabled"). ``task_counts=True`` fills each queue's
+        ``task_count``."""
         w = self._req("GET", "/v1/queues", params=_prune(
-            name_prefix=name_prefix, page_size=page_size, page_token=page_token))
+            name_prefix=name_prefix, state=state, task_counts="true" if task_counts else None,
+            page_size=page_size, page_token=page_token))
         return Page(
             items=[Queue.from_wire(q) for q in w.get("queues", [])],
             next_page_token=w.get("next_page_token"),
         )
 
+    def count_queues(self, *, name_prefix: Optional[str] = None) -> QueueCounts:
+        """How many queues there are in each run state."""
+        return QueueCounts.from_wire(
+            self._req("GET", "/v1/queues:count", params=_prune(name_prefix=name_prefix)))
+
     def delete_queue(self, name: str) -> None:
-        self._req("DELETE", f"/v1/queues/{_seg(name)}")
+        resp, reached = self._send("DELETE", f"/v1/queues/{_seg(name)}")
+        if reached and _is(resp, 404, "not_found"):
+            return  # an earlier attempt deleted it
+        _decode(resp)
 
     def pause_queue(self, name: str) -> Queue:
         return Queue.from_wire(self._req("POST", f"/v1/queues/{_seg(name)}:pause"))
@@ -339,8 +514,9 @@ class Pushq:
         return Queue.from_wire(self._req("POST", f"/v1/queues/{_seg(name)}:resume"))
 
     def purge_queue(self, name: str) -> Queue:
-        """Delete every task created up to now (exact watermark)."""
-        return Queue.from_wire(self._req("POST", f"/v1/queues/{_seg(name)}:purge"))
+        """Delete every task created up to now (exact watermark). Retried only
+        when the request never reached the server."""
+        return Queue.from_wire(self._req("POST", f"/v1/queues/{_seg(name)}:purge", kind=UNSENT))
 
     def queue_stats(self, name: str, *, id_prefix: Optional[str] = None) -> QueueStats:
         w = self._req("GET", f"/v1/queues/{_seg(name)}/stats", params=_prune(id_prefix=id_prefix))
@@ -366,6 +542,7 @@ class Pushq:
         create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
         expires_at: Optional[Union[datetime, str]] = None,
         expire_after_seconds: Optional[float] = None,
+        request_retry: bool = True,
     ) -> Task:
         """Enqueue a task. With ``create_queue``, a queue that doesn't exist
         yet is created from that config first; an existing queue is used
@@ -374,7 +551,12 @@ class Pushq:
         ``expires_at`` (or ``expire_after_seconds`` from now): a task that
         hasn't started a delivery by then is never delivered; it goes to the
         dead-letter queue (reason ``expired``) or ends in state ``expired``.
-        It must be after the scheduled time."""
+        It must be after the scheduled time.
+
+        Without ``task_id``, the client picks one (a UUIDv7) so that a retried
+        request can't enqueue the task twice. ``request_retry=False`` sends
+        this call once, without the client's retries (``retry`` is the task's
+        delivery retry policy)."""
         wire = _task_create_wire(
             task_id=task_id, url=url, path=path, method=method, headers=headers,
             body=body, json_body=json_body, schedule_time=schedule_time,
@@ -382,7 +564,16 @@ class Pushq:
             retry=retry, create_queue=create_queue,
             expires_at=expires_at, expire_after_seconds=expire_after_seconds,
         )
-        return Task.from_wire(self._req("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire))
+        if self._retrying(request_retry):
+            _fill_task_ids([wire])
+        resp, reached = self._send("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire,
+                                    retry=request_retry)
+        if reached and _is(resp, 409, "already_exists"):
+            try:  # an earlier attempt created it
+                return self.get_task(queue, wire["task_id"])
+            except (PushqError, httpx.TransportError):
+                pass
+        return Task.from_wire(_decode(resp))
 
     def create_tasks(
         self,
@@ -390,12 +581,25 @@ class Pushq:
         tasks: Iterable[Dict[str, Any]],
         *,
         create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        request_retry: bool = True,
     ) -> List[BatchResult]:
         """Batch enqueue (≤500). Each item is the kwargs of create_task.
-        ``create_queue`` works as on create_task, for the whole batch."""
-        w = self._req("POST", f"/v1/queues/{_seg(queue)}/tasks:batch",
-                      json=_batch_wire(tasks, create_queue))
-        return [BatchResult.from_wire(r) for r in w.get("results", [])]
+        ``create_queue`` works as on create_task, for the whole batch. Tasks
+        without a ``task_id`` get one from the client, as on create_task."""
+        wire = _batch_wire(tasks, create_queue)
+        if self._retrying(request_retry):
+            _fill_task_ids(wire["tasks"])
+        resp, reached = self._send("POST", f"/v1/queues/{_seg(queue)}/tasks:batch", json=wire,
+                                    retry=request_retry)
+        results = [BatchResult.from_wire(r) for r in _decode(resp).get("results", [])]
+        if reached:
+            for r in _batch_conflicts(results, wire["tasks"]):
+                try:
+                    r.task = self.get_task(queue, wire["tasks"][r.index]["task_id"])
+                    r.error = None
+                except (PushqError, httpx.TransportError):
+                    pass
+        return results
 
     def get_task(self, queue: str, task_id: str, *, view: str = "basic") -> Task:
         w = self._req("GET", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}", params={"view": view})
@@ -420,18 +624,23 @@ class Pushq:
         )
 
     def delete_task(self, queue: str, task_id: str) -> None:
-        self._req("DELETE", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}")
+        resp, reached = self._send("DELETE", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}")
+        if reached and _is(resp, 404, "not_found"):
+            return  # an earlier attempt deleted it
+        _decode(resp)
 
     def run_task(self, queue: str, task_id: str) -> Task:
-        """Force immediate dispatch (bypasses rate limits and PAUSED)."""
-        return Task.from_wire(self._req("POST", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}:run"))
+        """Force immediate dispatch (bypasses rate limits and PAUSED).
+        Retried only when the request never reached the server."""
+        return Task.from_wire(self._req(
+            "POST", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}:run", kind=UNSENT))
 
     def list_attempts(self, queue: str, task_id: str) -> List[Attempt]:
         w = self._req("GET", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}/attempts")
         return [Attempt.from_wire(a) for a in w.get("attempts", [])]
 
 
-class AsyncPushq:
+class AsyncPushq(_Common):
     """Async twin of Pushq with the same method surface."""
 
     def __init__(
@@ -439,13 +648,11 @@ class AsyncPushq:
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         *,
-        timeout: float = 30.0,
+        timeout: Union[float, None, _Unset] = UNSET,
         client: Optional[httpx.AsyncClient] = None,
+        retry: Optional[RetryConfig] = DEFAULT_RETRY,
     ):
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        self._http = client or httpx.AsyncClient(
-            base_url=_base(base_url), headers=headers, timeout=timeout
-        )
+        self._setup(base_url, api_key, timeout, client, retry, httpx.AsyncClient)
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -456,12 +663,37 @@ class AsyncPushq:
     async def __aexit__(self, *exc: Any) -> None:
         await self.aclose()
 
-    async def _req(self, method: str, path: str, json: Any = None, params: Any = None) -> Any:
-        resp = await self._http.request(method, path, json=json, params=params)
-        _raise_for(resp)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return resp.json()
+    async def _send(
+        self, method: str, path: str, *, json: Any = None, params: Any = None,
+        kind: str = SAFE, retry: bool = True,
+    ) -> Tuple[httpx.Response, bool]:
+        """See ``Pushq._send``. Cancelling the task stops retrying at once."""
+        budget = self._budget(retry)
+        retries = 0
+        reached = False  # an earlier, retried attempt may have reached pushq
+        while True:
+            try:
+                resp = await self._http.request(method, self._prefix + path, json=json, params=params, **self._kw)
+            except httpx.TransportError as exc:
+                delay = budget.delay(retries, None) if retryable_exception(exc, kind) else None
+                if delay is None:
+                    raise
+                reached = reached or not not_sent(exc)
+                retries += 1
+                await asyncio.sleep(delay)
+                continue
+            if resp.is_success or not retryable_status(resp.status_code, kind):
+                return resp, reached
+            delay = budget.delay(retries, retry_after(resp))
+            if delay is None:
+                return resp, reached
+            reached = reached or resp.status_code != 429
+            retries += 1
+            await asyncio.sleep(delay)
+
+    async def _req(self, method: str, path: str, json: Any = None, params: Any = None, kind: str = SAFE) -> Any:
+        resp, _ = await self._send(method, path, json=json, params=params, kind=kind)
+        return _decode(resp)
 
     async def upsert_queue(
         self,
@@ -474,6 +706,26 @@ class AsyncPushq:
     ) -> Queue:
         wire = _queue_config_wire(rate_limits, retry, target, dead_letter_queue)
         return Queue.from_wire(await self._req("PUT", f"/v1/queues/{_seg(name)}", json=wire))
+
+    async def create_queue(
+        self,
+        name: str,
+        *,
+        rate_limits: Optional[RateLimits] = None,
+        retry: Optional[Retry] = None,
+        target: Optional[Target] = None,
+        dead_letter_queue: Optional[str] = None,
+    ) -> Queue:
+        """See ``Pushq.create_queue``."""
+        wire = _queue_config_wire(rate_limits, retry, target, dead_letter_queue)
+        wire["name"] = name
+        resp, reached = await self._send("POST", "/v1/queues", json=wire)
+        if reached and _is(resp, 409, "already_exists"):
+            try:
+                return await self.get_queue(name)
+            except (PushqError, httpx.TransportError):
+                pass
+        return Queue.from_wire(_decode(resp))
 
     async def get_queue(self, name: str) -> Queue:
         return Queue.from_wire(await self._req("GET", f"/v1/queues/{_seg(name)}"))
@@ -493,6 +745,28 @@ class AsyncPushq:
         wire = _patch_wire(rate_limits, retry, target, dead_letter_queue, state, rate_limit_override)
         return Queue.from_wire(await self._req("PATCH", f"/v1/queues/{_seg(name)}", json=wire))
 
+    async def list_queues(
+        self,
+        *,
+        name_prefix: Optional[str] = None,
+        state: Optional[str] = None,
+        task_counts: bool = False,
+        page_size: Optional[int] = None,
+        page_token: Optional[str] = None,
+    ) -> Page:
+        """See ``Pushq.list_queues``."""
+        w = await self._req("GET", "/v1/queues", params=_prune(
+            name_prefix=name_prefix, state=state, task_counts="true" if task_counts else None,
+            page_size=page_size, page_token=page_token))
+        return Page(
+            items=[Queue.from_wire(q) for q in w.get("queues", [])],
+            next_page_token=w.get("next_page_token"),
+        )
+
+    async def count_queues(self, *, name_prefix: Optional[str] = None) -> QueueCounts:
+        return QueueCounts.from_wire(
+            await self._req("GET", "/v1/queues:count", params=_prune(name_prefix=name_prefix)))
+
     async def pause_queue(self, name: str) -> Queue:
         return Queue.from_wire(await self._req("POST", f"/v1/queues/{_seg(name)}:pause"))
 
@@ -500,27 +774,56 @@ class AsyncPushq:
         return Queue.from_wire(await self._req("POST", f"/v1/queues/{_seg(name)}:resume"))
 
     async def purge_queue(self, name: str) -> Queue:
-        return Queue.from_wire(await self._req("POST", f"/v1/queues/{_seg(name)}:purge"))
+        return Queue.from_wire(await self._req("POST", f"/v1/queues/{_seg(name)}:purge", kind=UNSENT))
 
     async def delete_queue(self, name: str) -> None:
-        await self._req("DELETE", f"/v1/queues/{_seg(name)}")
+        resp, reached = await self._send("DELETE", f"/v1/queues/{_seg(name)}")
+        if reached and _is(resp, 404, "not_found"):
+            return
+        _decode(resp)
 
     async def queue_stats(self, name: str, *, id_prefix: Optional[str] = None) -> QueueStats:
         w = await self._req("GET", f"/v1/queues/{_seg(name)}/stats", params=_prune(id_prefix=id_prefix))
         return QueueStats.from_wire(w)
 
-    async def create_task(self, queue: str, **kwargs: Any) -> Task:
+    async def create_task(
+        self,
+        queue: str,
+        *,
+        url: Optional[str] = None,
+        path: Optional[str] = None,
+        method: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        json_body: Any = None,
+        schedule_time: Optional[Union[datetime, str]] = None,
+        delay_seconds: Optional[float] = None,
+        dispatch_deadline_seconds: Optional[float] = None,
+        task_id: Optional[str] = None,
+        retry: Optional[Retry] = None,
+        create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        expires_at: Optional[Union[datetime, str]] = None,
+        expire_after_seconds: Optional[float] = None,
+        request_retry: bool = True,
+    ) -> Task:
+        """See ``Pushq.create_task``."""
         wire = _task_create_wire(
-            task_id=kwargs.get("task_id"), url=kwargs.get("url"), path=kwargs.get("path"),
-            method=kwargs.get("method"), headers=kwargs.get("headers"), body=kwargs.get("body"),
-            json_body=kwargs.get("json_body"), schedule_time=kwargs.get("schedule_time"),
-            delay_seconds=kwargs.get("delay_seconds"),
-            dispatch_deadline_seconds=kwargs.get("dispatch_deadline_seconds"),
-            retry=kwargs.get("retry"), create_queue=kwargs.get("create_queue"),
-            expires_at=kwargs.get("expires_at"),
-            expire_after_seconds=kwargs.get("expire_after_seconds"),
+            task_id=task_id, url=url, path=path, method=method, headers=headers,
+            body=body, json_body=json_body, schedule_time=schedule_time,
+            delay_seconds=delay_seconds, dispatch_deadline_seconds=dispatch_deadline_seconds,
+            retry=retry, create_queue=create_queue,
+            expires_at=expires_at, expire_after_seconds=expire_after_seconds,
         )
-        return Task.from_wire(await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire))
+        if self._retrying(request_retry):
+            _fill_task_ids([wire])
+        resp, reached = await self._send("POST", f"/v1/queues/{_seg(queue)}/tasks", json=wire,
+                                          retry=request_retry)
+        if reached and _is(resp, 409, "already_exists"):
+            try:
+                return await self.get_task(queue, wire["task_id"])
+            except (PushqError, httpx.TransportError):
+                pass
+        return Task.from_wire(_decode(resp))
 
     async def create_tasks(
         self,
@@ -528,34 +831,59 @@ class AsyncPushq:
         tasks: Iterable[Dict[str, Any]],
         *,
         create_queue: Union[QueueConfig, Dict[str, Any], None] = None,
+        request_retry: bool = True,
     ) -> List[BatchResult]:
-        w = await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks:batch",
-                            json=_batch_wire(tasks, create_queue))
-        return [BatchResult.from_wire(r) for r in w.get("results", [])]
+        """See ``Pushq.create_tasks``."""
+        wire = _batch_wire(tasks, create_queue)
+        if self._retrying(request_retry):
+            _fill_task_ids(wire["tasks"])
+        resp, reached = await self._send("POST", f"/v1/queues/{_seg(queue)}/tasks:batch", json=wire,
+                                          retry=request_retry)
+        results = [BatchResult.from_wire(r) for r in _decode(resp).get("results", [])]
+        if reached:
+            for r in _batch_conflicts(results, wire["tasks"]):
+                try:
+                    r.task = await self.get_task(queue, wire["tasks"][r.index]["task_id"])
+                    r.error = None
+                except (PushqError, httpx.TransportError):
+                    pass
+        return results
 
     async def get_task(self, queue: str, task_id: str, *, view: str = "basic") -> Task:
         w = await self._req("GET", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}", params={"view": view})
         return Task.from_wire(w)
 
-    async def list_tasks(self, queue: str, **kwargs: Any) -> Page:
+    async def list_tasks(
+        self,
+        queue: str,
+        *,
+        state: Optional[str] = None,
+        id_prefix: Optional[str] = None,
+        view: Optional[str] = None,
+        page_size: Optional[int] = None,
+        page_token: Optional[str] = None,
+    ) -> Page:
         w = await self._req("GET", f"/v1/queues/{_seg(queue)}/tasks", params=_prune(
-            state=kwargs.get("state"), id_prefix=kwargs.get("id_prefix"),
-            view=kwargs.get("view"), page_size=kwargs.get("page_size"),
-            page_token=kwargs.get("page_token")))
+            state=state, id_prefix=id_prefix, view=view,
+            page_size=page_size, page_token=page_token))
         return Page(
             items=[Task.from_wire(t) for t in w.get("tasks", [])],
             next_page_token=w.get("next_page_token"),
         )
 
     async def delete_task(self, queue: str, task_id: str) -> None:
-        await self._req("DELETE", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}")
+        resp, reached = await self._send("DELETE", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}")
+        if reached and _is(resp, 404, "not_found"):
+            return
+        _decode(resp)
 
     async def run_task(self, queue: str, task_id: str) -> Task:
-        return Task.from_wire(await self._req("POST", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}:run"))
+        return Task.from_wire(await self._req(
+            "POST", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}:run", kind=UNSENT))
 
     async def list_attempts(self, queue: str, task_id: str) -> List[Attempt]:
         w = await self._req("GET", f"/v1/queues/{_seg(queue)}/tasks/{_seg(task_id)}/attempts")
         return [Attempt.from_wire(a) for a in w.get("attempts", [])]
 
 
-__all__ = ["Pushq", "AsyncPushq", "PushqError", "UNSET"]
+__all__ = ["Pushq", "AsyncPushq", "PushqError", "UNSET", "RetryConfig"]

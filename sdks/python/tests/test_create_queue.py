@@ -15,7 +15,8 @@ def client(sent):
         if req.url.path.endswith(":batch"):
             return httpx.Response(200, json={"results": [{"task": TASK}]})
         return httpx.Response(201, json=TASK)
-    return Pushq(client=httpx.Client(base_url="http://x", transport=httpx.MockTransport(handler)))
+    # retry=None: no client-generated task ids, so the bodies are exactly what was passed.
+    return Pushq(client=httpx.Client(base_url="http://x", transport=httpx.MockTransport(handler)), retry=None)
 
 
 def test_create_task_sends_create_queue():

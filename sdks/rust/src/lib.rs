@@ -37,6 +37,15 @@
 //! # Ok(()) }
 //! ```
 //!
+//! ## Retries
+//!
+//! Calls that fail because of pushq or the network (connection errors,
+//! timeouts, 502/503/504, 429, and 500 where repeating is safe) are retried
+//! with exponential backoff for up to 30 seconds. `create_task` and
+//! `create_tasks` generate a UUIDv7 `task_id` when you don't set one, so a
+//! retry never enqueues a task twice. See [`RetryConfig`] to tune or turn
+//! this off. Dropping a call's future stops its retries.
+//!
 //! ## TLS
 //!
 //! The default `rustls` feature uses rustls. Turn off default features and
@@ -47,11 +56,13 @@
 
 mod client;
 mod error;
+mod retry;
 pub mod types;
 pub mod webhooks;
 
 pub use client::{Client, ClientBuilder, DEFAULT_BASE_URL};
 pub use error::{ApiError, Error, Result};
+pub use retry::RetryConfig;
 pub use types::*;
 pub use webhooks::{
     DEFAULT_TOLERANCE, Headers, VerificationError, sign, verify_signature,

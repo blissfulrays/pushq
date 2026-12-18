@@ -82,6 +82,9 @@ class PushqClientTest {
                 .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
                 .apiKey("test-key")
                 .timeout(Duration.ofSeconds(5))
+                // Retries off: these tests assert exact request bodies, and a
+                // retrying client adds a generated task_id. See RetryTest.
+                .noRetry()
                 .build();
     }
 
@@ -457,6 +460,7 @@ class PushqClientTest {
         assertEquals(3, body.at("/retry/max_attempts").asInt());
         assertFalse(body.has("json_body"));
         assertFalse(body.has("delay_seconds"));
+        // The client has retries disabled, so no task_id is generated.
         assertFalse(body.has("task_id"));
     }
 
@@ -747,7 +751,82 @@ class PushqClientTest {
         canned = new Canned(500, "text/plain", "boom: something broke");
         PushqException e = assertThrows(PushqException.class, () -> client.getQueue("q1"));
         assertEquals(500, e.getStatus());
-        assertNull(e.getCode());
+        assertEquals("internal", e.getCode(), "non-problem+json errors get code internal");
+        assertTrue(e.isCode("internal"));
         assertEquals("boom: something broke", e.getDetail());
+
+        canned = new Canned(502, "text/html", "");
+        e = assertThrows(PushqException.class, () -> client.getQueue("q1"));
+        assertEquals("internal", e.getCode());
+    }
+
+    @Test
+    void isCodeMatchesTheMachineCode() {
+        PushqException e = new PushqException(404, "not_found", "gone");
+        assertTrue(e.isCode("not_found"));
+        assertFalse(e.isCode("already_exists"));
+        assertFalse(e.isCode(null));
+        PushqException transport = new PushqException("down", new IOException("x"));
+        assertFalse(transport.isCode("internal"));
+        assertNull(transport.getCode());
+    }
+
+    // ----------------------------------------------------------- parity items
+
+    @Test
+    void listQueuesSendsStateAndTaskCountsAndDecodesTaskCount() {
+        canned = new Canned(200, "application/json",
+                "{\"queues\":[" + QUEUE_JSON.replace("\"dead_letter_queue\"", "\"task_count\":42,\"dead_letter_queue\"")
+                        + "]}");
+        QueuePage page = client.listQueues(ListQueuesParams.builder()
+                .state("paused").taskCounts(true).build());
+        assertEquals("state=paused&task_counts=true", recorded.uri.getRawQuery());
+        assertEquals(42L, page.getQueues().get(0).getTaskCount());
+
+        canned = new Canned(200, "application/json", "{\"queues\":[" + QUEUE_JSON + "]}");
+        page = client.listQueues(ListQueuesParams.builder().taskCounts(false).build());
+        assertNull(recorded.uri.getRawQuery(), "task_counts=false is not sent");
+        assertNull(page.getQueues().get(0).getTaskCount(), "absent unless requested");
+    }
+
+    @Test
+    void countQueuesHitsColonPath() {
+        canned = new Canned(200, "application/json",
+                "{\"total\":6,\"running\":3,\"paused\":2,\"disabled\":1}");
+        QueueCounts c = client.countQueues();
+        assertEquals("GET", recorded.method);
+        assertEquals("/v1/queues:count", recorded.uri.getRawPath());
+        assertNull(recorded.uri.getRawQuery());
+        assertEquals(6, c.getTotal());
+        assertEquals(3, c.getRunning());
+        assertEquals(2, c.getPaused());
+        assertEquals(1, c.getDisabled());
+
+        client.countQueues("em");
+        assertEquals("name_prefix=em", recorded.uri.getRawQuery());
+    }
+
+    @Test
+    void taskBodyDecodesBase64() {
+        canned = new Canned(200, "application/json",
+                TASK_JSON.replace("\"method\":\"POST\"", "\"method\":\"POST\",\"body_base64\":\"aGVsbG8=\""));
+        Task full = client.getTaskFull("q1", "t-1");
+        assertEquals("hello", new String(full.body(), StandardCharsets.UTF_8));
+
+        canned = new Canned(200, "application/json", TASK_JSON);
+        assertNull(client.getTask("q1", "t-1").body());
+    }
+
+    @Test
+    void taskCreateRejectsAllExclusivePairs() {
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> TaskCreate.builder()
+                .path("/p").expiresAt(Instant.now()).expireAfterSeconds(60).build());
+        assertTrue(e.getMessage().contains("expiresAt"));
+        assertTrue(assertThrows(IllegalStateException.class, () -> TaskCreate.builder()
+                .url("https://a.example").path("/p").build()).getMessage().contains("url"));
+        assertTrue(assertThrows(IllegalStateException.class, () -> TaskCreate.builder()
+                .body(new byte[]{1}).jsonBody(Map.of("a", 1)).build()).getMessage().contains("jsonBody"));
+        assertTrue(assertThrows(IllegalStateException.class, () -> TaskCreate.builder()
+                .scheduleTime(Instant.now()).delaySeconds(5).build()).getMessage().contains("delaySeconds"));
     }
 }

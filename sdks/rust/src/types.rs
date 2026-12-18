@@ -92,8 +92,10 @@ pub struct Target {
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub headers: HashMap<String, String>,
+    /// Headers sent with every delivery. `None` is not sent (keeps the
+    /// stored headers on a patch); `Some(HashMap::new())` clears them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
     /// Secret for signed delivery (`whsec_…` or any string). `None` keeps the
     /// stored secret; `Some(String::new())` clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,10 +292,20 @@ pub struct ListTasksParams {
 pub struct ListQueuesParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_prefix: Option<String>,
+    /// Only queues in this run state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<QueueState>,
+    /// Include each queue's [`task_count`](Queue::task_count).
+    #[serde(skip_serializing_if = "is_false")]
+    pub task_counts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_size: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_token: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 // ---------------------------------------------------------------------------
@@ -369,6 +381,10 @@ pub struct Queue {
     pub cooldown_until: Option<DateTime<Utc>>,
     /// The response that set the current or most recent cooldown.
     pub last_cooldown: Option<Cooldown>,
+    /// Unfinished tasks (pending, scheduled or running). Only set by
+    /// [`Client::list_queues`](crate::Client::list_queues) with
+    /// [`task_counts`](ListQueuesParams::task_counts).
+    pub task_count: Option<i64>,
 }
 
 /// A queue's stored rate limits, with server defaults filled in.
@@ -455,6 +471,18 @@ pub struct Cooldown {
     pub started_at: DateTime<Utc>,
     /// When it ends or ended (the time of the resume that ended it early).
     pub until: DateTime<Utc>,
+}
+
+/// How many queues are in each run state, from
+/// [`Client::count_queues`](crate::Client::count_queues).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct QueueCounts {
+    pub total: i64,
+    pub running: i64,
+    pub paused: i64,
+    pub disabled: i64,
 }
 
 /// Live counters for a queue.

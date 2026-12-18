@@ -68,6 +68,16 @@ public class WebhooksTests
             Webhooks.VerifySignature(Secret, new Dictionary<string, string>(), Payload, now: Now));
 
     [Fact]
+    public void MalformedWhsecSecretIsAVerificationFailure()
+    {
+        var ex = Assert.Throws<WebhookVerificationException>(() =>
+            Webhooks.VerifySignature("whsec_not*base64!", Headers(Payload), Payload, now: Now));
+        Assert.Contains("whsec_", ex.Message);
+        // Signing with it is still a bad argument.
+        Assert.Throws<ArgumentException>(() => Webhooks.Sign("whsec_not*base64!", Id, Ts, Payload));
+    }
+
+    [Fact]
     public void RawSecretsWork()
     {
         var h = Headers(Payload, secret: "plain-secret");

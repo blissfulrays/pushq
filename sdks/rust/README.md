@@ -49,6 +49,8 @@ async fn main() -> pushq::Result<()> {
 
 `None` always means "not sent": the server default on create, unchanged on a
 patch. Every request type implements `Default`, so set only what you need.
+To clear a queue's target headers on a patch, send an empty map:
+`Target { headers: Some(HashMap::new()), ..Default::default() }`.
 
 ### Your own types as the body
 
@@ -74,6 +76,24 @@ for r in results {
 
 `create_tasks_with_queue(queue, tasks, &config)` also creates the queue if it
 doesn't exist yet.
+
+### Listing and counting queues
+
+```rust
+use pushq::{ListQueuesParams, QueueState};
+
+let page = pq.list_queues(&ListQueuesParams {
+    name_prefix: Some("tenants/".into()),
+    state: Some(QueueState::Paused), // or Running, Disabled
+    task_counts: true,               // fills Queue::task_count
+    ..Default::default()
+}).await?;
+for q in &page.queues {
+    println!("{} {:?}", q.name, q.task_count);
+}
+
+let n = pq.count_queues(Some("tenants/")).await?; // total, running, paused, disabled
+```
 
 ### Rate-limited downstream APIs
 
@@ -131,6 +151,47 @@ pq.create_task(q, &TaskCreate {
     expire_after_seconds: Some(7.0 * 86400.0), // or expires_at: Some(datetime)
     ..TaskCreate::to_path("/reply")
 }).await?;
+```
+
+## Retries
+
+Calls that fail because of pushq or the network are retried automatically,
+with exponential backoff and full jitter (0.5 s doubling up to 10 s between
+attempts), for up to 30 seconds per call. Then the last error is returned,
+just as without retries.
+
+- Retried: connection errors (refused, reset, DNS, TLS), timeouts, 502, 503
+  and 504, and 500 on everything but `purge_queue` and `run_task`. A 429
+  waits for its `Retry-After` (also honoured on 503); if that's longer than
+  the time left, the 429 is returned right away. Other 4xx errors are never
+  retried.
+- `create_task` and `create_tasks` give every task without a `task_id` a
+  generated UUIDv7 one (your `TaskCreate` isn't modified), and send the same
+  IDs on every attempt, so a retry can't enqueue a task twice. If a retry gets
+  `already_exists` because an earlier attempt worked but its response was
+  lost, you get the created task back instead of the error. `create_queue`
+  does the same with the queue. With retries off, no IDs are generated.
+- `delete_task` and `delete_queue` treat `not_found` on a retry as success.
+- That recovery only happens when an earlier attempt could have reached
+  pushq; after nothing but refused connections or 429s, `already_exists` and
+  `not_found` are real and returned as errors.
+- `purge_queue` and `run_task` are retried only when the request can't have
+  reached pushq (connection refused, DNS failure) or got 429, since repeating
+  them isn't harmless.
+
+Dropping a call's future (a `tokio::time::timeout`, a `select!`) stops its
+retries. Configure or turn them off on the client; the setting applies to
+every call, including `create_task`:
+
+```rust
+use std::time::Duration;
+use pushq::RetryConfig;
+
+let pq = Client::builder()
+    .api_key("pq_...")
+    .retry(RetryConfig { max_elapsed: Duration::from_secs(10), ..Default::default() })
+    // or .no_retry() for a single attempt per call
+    .build()?;
 ```
 
 ## Verify deliveries

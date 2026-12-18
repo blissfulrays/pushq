@@ -33,6 +33,9 @@ public final class Queue {
     @JsonProperty("updated_at")
     private Instant updatedAt;
 
+    @JsonProperty("task_count")
+    private Long taskCount;
+
     @JsonProperty("rate_limit_override")
     private RateLimitOverride rateLimitOverride;
 
@@ -55,6 +58,15 @@ public final class Queue {
     /** One of {@code running}, {@code paused}, {@code disabled}. */
     public String getState() {
         return state;
+    }
+
+    /**
+     * Unfinished tasks (pending, scheduled or running). Only set by
+     * {@link Pushq#listQueues} with {@link ListQueuesParams.Builder#taskCounts(boolean)};
+     * {@code null} otherwise.
+     */
+    public Long getTaskCount() {
+        return taskCount;
     }
 
     public RateLimits getRateLimits() {

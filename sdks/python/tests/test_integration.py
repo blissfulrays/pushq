@@ -2,6 +2,7 @@
 import http.server
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -9,7 +10,17 @@ import time
 import httpx
 import pytest
 
-from pushq import AsyncPushq, Pushq, PushqError, QueueConfig, RateLimits, Retry, Target, verify_signature
+from pushq import (
+    AsyncPushq,
+    Pushq,
+    PushqError,
+    QueueConfig,
+    RateLimits,
+    Retry,
+    RetryConfig,
+    Target,
+    verify_signature,
+)
 
 BIN = os.environ.get("PUSHQ_BIN")
 PORT = 18345
@@ -222,3 +233,121 @@ def test_cooldown_override_and_expiry_fields(server):
     wait_for(lambda: pq.get_task("py-ig/1/dm", t.id).state == "expired", what="expiry")
     assert pq.queue_stats("py-ig/1/dm").expired == 1
     assert [x.id for x in pq.list_tasks("py-ig/1/dm", state="expired").items] == [t.id]
+
+
+# --- request retries against the real server ---
+
+
+class _LostResponseProxy(http.server.BaseHTTPRequestHandler):
+    """Forwards to pushq. The first task create reaches pushq, but its real
+    response is thrown away and the client gets a 502 instead."""
+
+    upstream = ""
+    lost = False
+
+    def _forward(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else None
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
+        resp = httpx.request(self.command, self.upstream + self.path, headers=headers, content=body)
+        cls = type(self)
+        if self.command == "POST" and self.path.endswith("/tasks") and not cls.lost:
+            cls.lost = True
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(resp.status_code)
+        for k, v in resp.headers.items():
+            if k.lower() not in ("content-length", "transfer-encoding", "connection", "content-encoding"):
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(resp.content)))
+        self.end_headers()
+        self.wfile.write(resp.content)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
+
+    def log_message(self, *args):
+        pass
+
+
+def test_retry_after_lost_response_creates_one_task(server):
+    _LostResponseProxy.upstream = f"http://127.0.0.1:{PORT}"
+    _LostResponseProxy.lost = False
+    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LostResponseProxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        direct = Pushq(f"http://127.0.0.1:{PORT}")
+        direct.upsert_queue("py-lost", target=Target(base_url=server["receiver_url"]))
+        direct.pause_queue("py-lost")
+
+        pq = Pushq(f"http://127.0.0.1:{proxy.server_address[1]}",
+                   retry=RetryConfig(initial_delay=0.01, max_delay=0.05))
+        task = pq.create_task("py-lost", path="/lost", delay_seconds=3600)
+        assert _LostResponseProxy.lost
+        assert task.queue == "py-lost" and task.id
+        assert [t.id for t in direct.list_tasks("py-lost").items] == [task.id]
+    finally:
+        proxy.shutdown()
+
+
+def _pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (src, dst):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def test_retry_after_connection_refused(server):
+    # Nothing listens on the port at first, so connections are refused; the
+    # forwarder starts listening on it a moment later.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    def serve():
+        time.sleep(0.3)
+        sock.bind(("127.0.0.1", port))
+        sock.listen()
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            up = socket.create_connection(("127.0.0.1", PORT))
+            threading.Thread(target=_pipe, args=(conn, up), daemon=True).start()
+            threading.Thread(target=_pipe, args=(up, conn), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    class Counting(httpx.HTTPTransport):
+        calls = 0
+
+        def handle_request(self, request):
+            Counting.calls += 1
+            return super().handle_request(request)
+
+    try:
+        Pushq(f"http://127.0.0.1:{PORT}").upsert_queue(
+            "py-refused", target=Target(base_url=server["receiver_url"]))
+        pq = Pushq(f"http://127.0.0.1:{port}", client=httpx.Client(transport=Counting()),
+                   retry=RetryConfig(initial_delay=0.05, max_delay=0.1))
+        task = pq.create_task("py-refused", path="/r", delay_seconds=3600)
+        assert task.queue == "py-refused"
+        assert Counting.calls >= 2
+        pq.purge_queue("py-refused")  # through the proxy, now accepting
+    finally:
+        sock.close()

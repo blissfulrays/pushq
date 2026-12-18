@@ -172,6 +172,19 @@ export interface Queue {
   purgedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
+  /**
+   * Unfinished tasks (pending, scheduled or running). Set only by
+   * `listQueues({ taskCounts: true })`.
+   */
+  taskCount?: number;
+}
+
+/** How many queues are in each run state ({@link Pushq.countQueues}). */
+export interface QueueCounts {
+  total: number;
+  running: number;
+  paused: number;
+  disabled: number;
 }
 
 export interface QueueStats {
@@ -237,10 +250,27 @@ export interface TaskCreate {
   createQueue?: QueueConfig;
 }
 
+/** Per-call options every method accepts. */
+export interface RequestOptions {
+  /**
+   * Cancels the call, including any automatic retries and the wait between
+   * them. The call rejects with the signal's reason.
+   */
+  signal?: AbortSignal;
+}
+
+/** Options for {@link Pushq.createTask}. */
+export interface CreateTaskOptions extends RequestOptions {
+  /** `false` turns off automatic retries for this call only. */
+  retry?: boolean;
+}
+
 /** Options for {@link Pushq.createTasks}. */
-export interface CreateTasksOptions {
+export interface CreateTasksOptions extends RequestOptions {
   /** Create the queue from this config if it doesn't exist, as on createTask. */
   createQueue?: QueueConfig;
+  /** `false` turns off automatic retries for this call only. */
+  retry?: boolean;
 }
 
 export interface Task {
@@ -283,7 +313,7 @@ export interface BatchResult {
   error?: { code: string; detail: string };
 }
 
-export interface ListTasksParams {
+export interface ListTasksParams extends RequestOptions {
   state?: "pending" | "running" | "succeeded" | "failed" | "expired";
   idPrefix?: string;
   view?: "basic" | "full";
@@ -291,10 +321,18 @@ export interface ListTasksParams {
   pageToken?: string;
 }
 
-export interface ListQueuesParams {
+export interface ListQueuesParams extends RequestOptions {
   namePrefix?: string;
+  /** Only queues in this run state. */
+  state?: "running" | "paused" | "disabled";
+  /** Fill in each queue's `taskCount` (unfinished tasks). */
+  taskCounts?: boolean;
   pageSize?: number;
   pageToken?: string;
+}
+
+export interface CountQueuesParams extends RequestOptions {
+  namePrefix?: string;
 }
 
 export interface Page<T> {

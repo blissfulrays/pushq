@@ -7,6 +7,7 @@ headers, compatible with https://www.standardwebhooks.com.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import time
@@ -19,12 +20,16 @@ class WebhookVerificationError(Exception):
 
 def _signing_key(secret: str) -> bytes:
     if secret.startswith("whsec_"):
-        return base64.b64decode(secret[len("whsec_"):])
+        try:
+            return base64.b64decode(secret[len("whsec_"):], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise WebhookVerificationError("invalid whsec_ secret: not valid base64") from exc
     return secret.encode()
 
 
 def sign(secret: str, msg_id: str, timestamp: int, payload: Union[bytes, str]) -> str:
-    """Compute a ``v1,<base64>`` signature (tooling/tests)."""
+    """Compute a ``v1,<base64>`` signature (tooling/tests). A ``whsec_``
+    secret that isn't valid base64 raises :class:`WebhookVerificationError`."""
     body = payload.encode() if isinstance(payload, str) else payload
     message = f"{msg_id}.{timestamp}.".encode() + body
     mac = hmac.new(_signing_key(secret), message, hashlib.sha256).digest()

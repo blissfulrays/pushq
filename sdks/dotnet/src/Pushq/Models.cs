@@ -241,6 +241,24 @@ namespace Pushq
         [JsonPropertyName("cooldown_until")] public DateTimeOffset? CooldownUntil { get; set; }
         /// <summary>The response that set the current or most recent cooldown; null if there never was one.</summary>
         [JsonPropertyName("last_cooldown")] public Cooldown? LastCooldown { get; set; }
+        /// <summary>
+        /// Unfinished tasks (pending, scheduled or running). Only set by
+        /// <see cref="PushqClient.ListQueuesAsync"/> with <see cref="ListQueuesOptions.TaskCounts"/>; null otherwise.
+        /// </summary>
+        [JsonPropertyName("task_count")] public long? TaskCount { get; set; }
+    }
+
+    /// <summary>How many queues are in each run state (<see cref="PushqClient.CountQueuesAsync"/>).</summary>
+    public sealed class QueueCounts
+    {
+        /// <summary>All queues.</summary>
+        [JsonPropertyName("total")] public long Total { get; set; }
+        /// <summary>Queues dispatching normally.</summary>
+        [JsonPropertyName("running")] public long Running { get; set; }
+        /// <summary>Paused queues.</summary>
+        [JsonPropertyName("paused")] public long Paused { get; set; }
+        /// <summary>Disabled queues.</summary>
+        [JsonPropertyName("disabled")] public long Disabled { get; set; }
     }
 
     /// <summary>Live queue statistics.</summary>
@@ -285,7 +303,7 @@ namespace Pushq
     {
         /// <summary>Client-chosen ID for deduplication (409 on collision). Null = server-generated UUIDv7.</summary>
         public string? TaskId { get; set; }
-        /// <summary>Absolute http(s) URL. Set exactly one of Url or Path.</summary>
+        /// <summary>Absolute http(s) URL. Exclusive with <see cref="Path"/>.</summary>
         public string? Url { get; set; }
         /// <summary>Path resolved against the queue's target base URL at dispatch time.</summary>
         public string? Path { get; set; }
@@ -458,6 +476,10 @@ namespace Pushq
     {
         /// <summary>Only names starting with this, e.g. "user/" for a folder.</summary>
         public string? NamePrefix { get; set; }
+        /// <summary>Only queues in this run state.</summary>
+        public QueueState? State { get; set; }
+        /// <summary>Also return each queue's <see cref="Queue.TaskCount"/> (its unfinished tasks).</summary>
+        public bool TaskCounts { get; set; }
         /// <summary>Page size (server default 100, max 1000).</summary>
         public int? PageSize { get; set; }
         /// <summary>Token from a previous page.</summary>

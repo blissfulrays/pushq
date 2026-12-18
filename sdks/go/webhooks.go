@@ -15,10 +15,16 @@ import (
 // ErrVerification is wrapped by all VerifySignature failures.
 var ErrVerification = errors.New("pushq webhook verification failed")
 
+// DefaultTolerance is the recommended VerifySignature tolerance: how far the
+// webhook-timestamp may be from now (replay protection).
+const DefaultTolerance = 5 * time.Minute
+
 // VerifySignature verifies a pushq delivery (Standard Webhooks scheme:
 // HMAC-SHA256 over "id.timestamp.payload"). Returns the webhook id
 // ("queue/task_id" — stable across retries, usable as an idempotency key).
-// tolerance <= 0 disables timestamp checking.
+// Pass DefaultTolerance unless you need another window; tolerance <= 0
+// disables timestamp checking. All failures, including a malformed whsec_
+// secret, wrap ErrVerification.
 func VerifySignature(secret string, headers http.Header, payload []byte, tolerance time.Duration) (string, error) {
 	return verifyAt(secret, headers, payload, tolerance, time.Now())
 }

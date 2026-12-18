@@ -36,7 +36,58 @@ await pq.pauseQueue("account-42");
 await pq.resumeQueue("account-42");
 await pq.purgeQueue("account-42");
 const stats = await pq.queueStats("account-42", { idPrefix: "follow_up_" });
+
+// Find queues (admin role)
+const paused = await pq.listQueues({ namePrefix: "account-", state: "paused", taskCounts: true });
+console.log(paused.items.map((q) => [q.name, q.taskCount])); // taskCount: unfinished tasks
+const counts = await pq.countQueues({ namePrefix: "account-" }); // { total, running, paused, disabled }
 ```
+
+`createTask` rejects before sending when a task sets both of `body`/`jsonBody`,
+`url`/`path`, `scheduleTime`/`delaySeconds` or `expiresAt`/`expireAfterSeconds`.
+
+Every method takes an `AbortSignal` (in its options object, or a trailing
+`{ signal }`); aborting cancels the call and any retries:
+
+```ts
+await pq.getQueue("account-42", { signal: AbortSignal.timeout(5_000) });
+```
+
+## Retries
+
+Calls that fail because of pushq or the network are retried automatically:
+connection errors (refused, reset, DNS, TLS), per-attempt timeouts
+(`timeoutMs`), and `502`/`503`/`504`. `500` is retried too, except on
+`purgeQueue` and `runTask`. A `429` waits for its `Retry-After`. Other `4xx`
+errors are never retried. Backoff is exponential with full jitter (0.5s
+doubling up to 10s), and a call gives up after 30s in total, rejecting with the
+last error as it would without retries.
+
+- **`createTask` / `createTasks` are safe to retry.** A task without a `taskId`
+  gets a UUIDv7 ID from the client before the first attempt, sent on every
+  attempt (your input object isn't changed). If an attempt reached pushq but
+  its response was lost, the retry gets `already_exists`, and the client
+  returns the task that attempt created instead. In a batch, those items come
+  back as tasks.
+- `createQueue` returns the queue on such an `already_exists`, and
+  `deleteQueue`/`deleteTask` treat `not_found` on a retry as deleted.
+- `purgeQueue` and `runTask` are not idempotent, so they are retried only when
+  the request never reached the server (connection refused, DNS failure) or
+  got a `429`.
+
+```ts
+const pq = new Pushq({
+  apiKey: "pq_...",
+  retry: { maxElapsedMs: 10_000, initialDelayMs: 200, maxDelayMs: 2_000 },
+});
+new Pushq({ apiKey: "pq_...", retry: false });             // no retries (or maxElapsedMs: 0)
+await pq.createTask("account-42", { path: "/x" }, { retry: false }); // this call only
+```
+
+On runtimes without Web Crypto (Node 18 without
+`--experimental-global-webcrypto`) the client can't generate IDs, so a
+`createTask` without a `taskId` is retried only when the request never reached
+the server.
 
 ### Rate-limited downstream APIs
 
@@ -102,5 +153,9 @@ app.post("/hooks/send-message", async (req, res) => {
 });
 ```
 
+A malformed secret (a `whsec_` value that isn't base64, or an empty one) also
+throws `WebhookVerificationError`.
+
 Errors reject with `PushqError` carrying `.status`, `.code`
-(`already_exists`, `not_found`, `failed_precondition`, …), and `.detail`.
+(`already_exists`, `not_found`, `failed_precondition`, …), and `.detail`;
+`err.isCode("not_found")` checks the code.

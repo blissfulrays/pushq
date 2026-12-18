@@ -111,7 +111,68 @@ pq.create_task("instagram/1784/private_replies", path="/reply",
 # or expires_at=datetime(...); batch items take the same keys.
 ```
 
+### Listing and counting queues
+
+```python
+page = pq.list_queues(name_prefix="tenants/", state="paused", task_counts=True)
+for q in page.items:
+    print(q.name, q.task_count)        # task_count only with task_counts=True
+
+counts = pq.count_queues(name_prefix="tenants/")
+print(counts.total, counts.running, counts.paused, counts.disabled)
+```
+
 `AsyncPushq` mirrors the same surface with `async`/`await`.
+
+## Retries
+
+Requests that fail because of pushq or the network are retried
+automatically, for up to 30 seconds per call, with exponential backoff and
+full jitter (0.5s doubling up to 10s between attempts). Retried:
+
+- connection errors (refused, reset, DNS, TLS handshake) and timeouts;
+- `502`, `503`, `504`, and `500`;
+- `429`, waiting for `Retry-After` when the server sends it (if that wait
+  doesn't fit in what's left of the 30 seconds, the `429` is raised at once).
+
+Other `4xx` errors are never retried. When the time is up, the last error is
+raised exactly as without retries (`PushqError`, or the `httpx` exception for
+a connection error).
+
+`create_task` and `create_tasks` stay safe to retry: a task without a
+`task_id` gets one from the client (a UUIDv7, like the ids the server
+assigns) before the first attempt, and every attempt sends the same id. If
+an attempt's response was lost and the retry gets `already_exists`, the
+client fetches the task and returns it, so you get the task, not an error,
+and it's enqueued once. `create_queue` and the deletes recover the same way.
+
+`purge_queue` and `run_task` aren't idempotent, so they're retried only when
+the request never reached pushq (connection refused, DNS failure) or got a
+`429`.
+
+```python
+from pushq import Pushq, RetryConfig
+
+pq = Pushq(api_key="pq_...", retry=RetryConfig(max_elapsed=10))   # shorter budget
+pq = Pushq(api_key="pq_...", retry=None)                          # no retries
+
+# One call without retries (and without a client-generated task_id):
+pq.create_task("account-42", path="/hooks/x", request_retry=False)
+```
+
+`RetryConfig` also takes `initial_delay` and `max_delay` (seconds);
+`max_elapsed=0` turns retries off too. `timeout` (default 30s) applies to each
+attempt. Cancelling an `AsyncPushq` call stops its retries at once.
+
+`create_task(retry=Retry(...))` is something else: it sets how pushq retries
+*delivering* the task to your endpoint.
+
+### Your own httpx client
+
+Pass `client=httpx.Client(...)` (or `httpx.AsyncClient`) to control
+transports, proxies or connection pools. `base_url`, `api_key` and `timeout`
+given to `Pushq` are still applied to every request; whatever you leave out
+comes from the client.
 
 ## Verify deliveries (FastAPI)
 
@@ -135,5 +196,12 @@ async def send_message(request: Request):
     ...
 ```
 
+A `whsec_` secret that isn't valid base64 also raises
+`WebhookVerificationError`.
+
 Errors raise `PushqError` with `.status`, `.code`
-(`already_exists`, `not_found`, `failed_precondition`, …), and `.detail`.
+(`already_exists`, `not_found`, `failed_precondition`, …), and `.detail`;
+`err.is_code("already_exists")` checks the code. Conflicting arguments
+(`url` and `path`, `body` and `json_body`, `schedule_time` and
+`delay_seconds`, `expires_at` and `expire_after_seconds`) raise `ValueError`
+before anything is sent.

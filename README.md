@@ -81,7 +81,7 @@ The same flow in Python, Go, Java, .NET, Rust and curl is in the [quickstart](ht
 - **Per-queue rate limits and concurrency caps:** token-bucket rate limiting with bursts, so a backlog never floods a downstream API. `Retry-After` on 429/503 pauses the queue for as long as the API asks (up to a cap you set), and a `Pushq-Rate-Factor` header or a temporary override lowers its rate for a while.
 - **Cloud Tasks–compatible retries:** exponential-then-linear backoff, `max_attempts` and `max_retry_duration`, plus **per-task overrides**.
 - **Scheduled and delayed delivery:** deliver now or up to a year ahead, with `delay_seconds` or `schedule_time`.
-- **Deduplication:** a client-chosen `task_id` makes enqueueing safe to retry.
+- **Deduplication:** a client-chosen `task_id` makes enqueueing safe to retry. The SDKs retry calls that fail because of pushq or the network on their own, and give each new task an ID first, so a retry never enqueues it twice.
 - **Dead-letter queues:** tasks that run out of retries land in a queue you can inspect and replay.
 - **Task expiry:** give a task `expires_at` or `expire_after_seconds` and it is never delivered late; it goes to the dead-letter queue or ends as `expired`.
 - **Signed delivery:** Standard Webhooks HMAC signatures, verified in constant time by every SDK, or static auth headers.
