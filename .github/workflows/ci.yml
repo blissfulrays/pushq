@@ -92,10 +92,12 @@ jobs:
       # a published version can never be corrected — only superseded.
       - run: cd sdks/typescript && npm run check:exports
       # S3 emulator for the fallback store's S3 tests (supports conditional
-      # writes). A venv because the runner's system Python is externally managed.
+      # writes). A venv because the runner's system Python is externally managed;
+      # built from the system Python (3.12) because moto needs 3.10+ and
+      # setup-python may have put an older one first on PATH.
       - name: Start moto (S3 emulator)
         run: |
-          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          /usr/bin/python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
           (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
           for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       - run: cd sdks/typescript && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 npm test
@@ -119,10 +121,12 @@ jobs:
         with: { python-version: "${{ matrix.python-version }}" }
       - run: go build -o pushq ./cmd/pushq
       # S3 emulator for the fallback store's S3 tests (supports conditional
-      # writes). A venv because the runner's system Python is externally managed.
+      # writes). A venv because the runner's system Python is externally managed;
+      # built from the system Python (3.12) because moto needs 3.10+ and
+      # setup-python may have put an older one first on PATH.
       - name: Start moto (S3 emulator)
         run: |
-          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          /usr/bin/python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
           (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
           for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       - run: cd sdks/python && pip install -e ".[dev,s3]"
@@ -147,10 +151,12 @@ jobs:
         with: { go-version: "1.26" }
       - run: go build -o pushq ./cmd/pushq
       # S3 emulator for the fallback store's S3 tests (supports conditional
-      # writes). A venv because the runner's system Python is externally managed.
+      # writes). A venv because the runner's system Python is externally managed;
+      # built from the system Python (3.12) because moto needs 3.10+ and
+      # setup-python may have put an older one first on PATH.
       - name: Start moto (S3 emulator)
         run: |
-          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          /usr/bin/python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
           (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
           for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       # Unit tests plus end-to-end tests against the real server. s3store and
@@ -176,10 +182,12 @@ jobs:
         with: { dotnet-version: "10.0.x" }
       - run: go build -o pushq ./cmd/pushq
       # S3 emulator for the fallback store's S3 tests (supports conditional
-      # writes). A venv because the runner's system Python is externally managed.
+      # writes). A venv because the runner's system Python is externally managed;
+      # built from the system Python (3.12) because moto needs 3.10+ and
+      # setup-python may have put an older one first on PATH.
       - name: Start moto (S3 emulator)
         run: |
-          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          /usr/bin/python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
           (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
           for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       # Unit tests plus integration tests against the real server.
@@ -225,10 +233,12 @@ jobs:
         # Maven Central, which rate-limits (429) GitHub's shared runner IPs.
         with: { distribution: temurin, java-version: "21", cache: maven }
       # S3 emulator for the fallback store's S3 tests (supports conditional
-      # writes). A venv because the runner's system Python is externally managed.
+      # writes). A venv because the runner's system Python is externally managed;
+      # built from the system Python (3.12) because moto needs 3.10+ and
+      # setup-python may have put an older one first on PATH.
       - name: Start moto (S3 emulator)
         run: |
-          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          /usr/bin/python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
           (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
           for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       - run: cd sdks/java && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 mvn -q --batch-mode package
@@ -268,10 +278,12 @@ jobs:
       # Unit, wire-format and doc tests, plus end-to-end tests against the
       # real server.
       # S3 emulator for the fallback store's S3 tests (supports conditional
-      # writes). A venv because the runner's system Python is externally managed.
+      # writes). A venv because the runner's system Python is externally managed;
+      # built from the system Python (3.12) because moto needs 3.10+ and
+      # setup-python may have put an older one first on PATH.
       - name: Start moto (S3 emulator)
         run: |
-          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          /usr/bin/python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
           (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
           for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       - run: cd sdks/rust && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 cargo test --all-features
