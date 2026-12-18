@@ -100,6 +100,7 @@ The same flow in Python, Go, Java, .NET and curl is in the [quickstart](https://
 | Go | `go get github.com/blissfulrays/pushq/sdks/go` | [source](sdks/go) |
 | Java | `io.github.blissfulrays:pushq` (Maven Central coming; [build from source](sdks/java)) | [source](sdks/java) |
 | .NET | `dotnet add package Pushq` | [source](sdks/dotnet) |
+| Rust | `cargo add pushq` (crates.io coming; until then `cargo add --git https://github.com/blissfulrays/pushq pushq`) | [source](sdks/rust) |
 | Anything else | Plain HTTP, described by an [OpenAPI 3.1 spec](https://api.pushqueue.dev/openapi.json) | [API reference](https://pushqueue.dev/docs/reference/api/) |
 
 Every SDK includes the client and a `verify_signature` helper for receivers. [Install and configure an SDK →](https://pushqueue.dev/docs/getting-started/sdks/)
@@ -139,6 +140,7 @@ const pq = new Pushq({ baseUrl: "http://localhost:8080", apiKey: process.env.PUS
 | Go | `pushq.New("http://localhost:8080", apiKey)` |
 | Java | `Pushq.builder().baseUrl("http://localhost:8080")` |
 | .NET | `new PushqClient("http://localhost:8080", apiKey: ...)` |
+| Rust | `Client::builder().base_url("http://localhost:8080").api_key(...).build()?` |
 
 Or deploy it in one click:
 
@@ -195,7 +197,7 @@ make test-pg     # + Postgres conformance and blue/green tests (needs PUSHQ_TEST
 make build       # binary with the embedded dashboard (needs Node 20+)
 ```
 
-Binaries, the Docker image and all five SDKs are released automatically when a change merges to `main`; see [docs/publishing.md](docs/publishing.md). Bug reports and pull requests are welcome in [issues](https://github.com/blissfulrays/pushq/issues).
+Binaries, the Docker image and all six SDKs are released automatically when a change merges to `main`; see [docs/publishing.md](docs/publishing.md). Bug reports and pull requests are welcome in [issues](https://github.com/blissfulrays/pushq/issues).
 
 ## License
 

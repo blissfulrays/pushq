@@ -2,7 +2,7 @@
 
 Releases are automatic. When a change lands on `main` and CI passes there,
 `.github/workflows/release.yml` tags the next version and publishes it
-everywhere: binaries, the Docker image, and all five SDKs.
+everywhere: binaries, the Docker image, and all six SDKs.
 
 ## How versions are picked
 
@@ -34,9 +34,10 @@ failed CI run on `main` never releases.
 | Python | PyPI | Trusted Publishing (no secret) | no — fails loudly |
 | Java | Maven Central | 4 secrets (see below) | yes |
 | C# / .NET | NuGet | Trusted Publishing + `NUGET_USER` secret | yes |
+| Rust | crates.io | `CARGO_REGISTRY_TOKEN` for the first publish, then Trusted Publishing | yes |
 | Go | none — just a git tag | none | — |
 
-Maven and NuGet skip themselves until their secrets exist. npm and PyPI always try to
+Maven, NuGet and crates.io skip themselves until they are set up. npm and PyPI always try to
 publish and fail loudly when their trusted publisher isn't set up: a silent
 skip would look exactly like a release that quietly shipped nothing.
 
@@ -95,7 +96,8 @@ expired or wrong token as `E404 Not Found - PUT https://registry.npmjs.org/pushq
 If one registry failed (say npm), fix its credentials and run the *release*
 workflow by hand with the **same version**, e.g. `0.1.0-beta.5`. It rebuilds
 from that version's tagged commit, and anything already published (the GitHub
-release and binaries, the npm version, PyPI files, the Go tag) is skipped.
+release and binaries, the npm version, PyPI files, the crates.io version, the
+Go tag) is skipped.
 Docker re-pushes the same image tag. For a single failed job you can also use
 *Re-run failed jobs* on the original run.
 
@@ -185,6 +187,33 @@ ship a `.snupkg` with symbols and SourceLink, so debuggers step into the SDK
 source.
 
 Until `NUGET_USER` exists the job skips itself with a notice.
+
+### crates.io (Rust SDK)
+
+crates.io supports **Trusted Publishing** too, but only for a crate that
+already exists, so the first release needs a token.
+
+1. Sign in at crates.io with GitHub and verify your email (publishing
+   requires it). Check the name is still free:
+   `curl -s -o /dev/null -w '%{http_code}\n' -A pushq https://crates.io/api/v1/crates/pushq`
+   (404 = available).
+2. Account Settings → **API Tokens** → *New Token* with the
+   `publish-new` and `publish-update` scopes, limited to the crate `pushq`,
+   with an expiry. Add it as the repository secret `CARGO_REGISTRY_TOKEN`.
+3. After the first release publishes `pushq`, open the crate on crates.io →
+   **Settings** → *Trusted Publishing* → *Add*:
+   - Repository owner: `blissfulrays`
+   - Repository name: `pushq`
+   - Workflow filename: `release.yml`
+   - Environment: leave empty
+4. Delete the `CARGO_REGISTRY_TOKEN` secret (and revoke the token). The
+   `crates` job now logs in with `rust-lang/crates-io-auth-action`, which
+   trades GitHub's OIDC token for a crates.io token that lasts 30 minutes.
+
+With neither the secret nor a trusted publisher, the job skips itself with a
+notice. Prereleases (`1.2.0-beta.1`) publish too; `cargo add pushq` ignores
+them unless asked for by exact version, like an npm dist-tag. Published
+versions can't be deleted, only yanked (`cargo yank --version X pushq`).
 
 ### Go SDK
 

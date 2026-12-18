@@ -1,8 +1,9 @@
 name: release
 
 # Publishes everything at one version: binaries, the Docker image, and all
-# five SDKs. npm, PyPI and NuGet use Trusted Publishing; Maven and NuGet skip
-# themselves until their secrets exist. See docs/publishing.md.
+# six SDKs. npm, PyPI, NuGet and crates.io use Trusted Publishing; Maven,
+# NuGet and crates.io skip themselves until they are set up. See
+# docs/publishing.md.
 #
 # Three ways in:
 #   - Merge to main (automatic): once CI passes on main, the next version is
@@ -477,6 +478,63 @@ jobs:
         run: |
           dotnet nuget push "sdks/dotnet/out/*.nupkg" --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+  # crates.io Trusted Publishing: crates-io-auth-action trades GitHub's OIDC
+  # token for a crates.io token that lives for 30 minutes. crates.io only
+  # allows trusted publishing for a crate that already exists, so the very
+  # first publish uses the CARGO_REGISTRY_TOKEN secret instead. With neither,
+  # the job skips itself with a notice.
+  crates:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # crates.io Trusted Publishing (OIDC)
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ needs.version.outputs.sha }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Set version
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          cd sdks/rust
+          # First line starting "version =" is the [package] version.
+          perl -0pi -e 's/^version = ".*?"/version = "$ENV{V}"/m' Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
+      # Safe to re-run: a version crates.io already has is left alone.
+      - name: Already published?
+        id: existing
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          if curl -sf -A "pushq-release (github.com/blissfulrays/pushq)" \
+               "https://crates.io/api/v1/crates/pushq/$V" >/dev/null; then
+            echo "::notice title=Already on crates.io::pushq $V is already published; nothing to do."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Fails (and is ignored) until a trusted publisher is configured for
+      # pushq on crates.io; the token secret is the fallback.
+      - name: crates.io login (OIDC)
+        if: steps.existing.outputs.published != 'true'
+        id: auth
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish
+        if: steps.existing.outputs.published != 'true'
+        env:
+          OIDC_TOKEN: ${{ steps.auth.outputs.token }}
+          SECRET_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          cd sdks/rust
+          export CARGO_REGISTRY_TOKEN="${OIDC_TOKEN:-$SECRET_TOKEN}"
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice title=crates.io skipped::Set the CARGO_REGISTRY_TOKEN secret (first publish) or a trusted publisher on crates.io (docs/publishing.md) to publish the Rust SDK."
+            exit 0
+          fi
+          # --allow-dirty: the version was just rewritten above.
+          cargo publish --allow-dirty
 
   # The Go SDK is a nested module: `go get .../sdks/go@vX.Y.Z` resolves the
   # tag `sdks/go/vX.Y.Z`, not the repo-root tag. Nothing to upload — the proxy
