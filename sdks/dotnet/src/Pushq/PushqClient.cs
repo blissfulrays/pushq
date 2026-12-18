@@ -67,6 +67,11 @@ namespace Pushq
         /// (30 second budget per call). <see cref="RetryOptions.None"/> or null disables them.
         /// </summary>
         public RetryOptions? Retry { get; set; } = new RetryOptions();
+        /// <summary>
+        /// Opt-in fallback store: <see cref="PushqClient.EnqueueAsync"/> saves tasks it can't send because
+        /// pushq is unreachable or failing, and the client sends them later. Null (default) turns it off.
+        /// </summary>
+        public FallbackOptions? Fallback { get; set; }
     }
 
     /// <summary>
@@ -84,7 +89,7 @@ namespace Pushq
     /// });
     /// </code>
     /// </example>
-    public sealed class PushqClient : IDisposable
+    public sealed partial class PushqClient : IDisposable, IAsyncDisposable
     {
         private readonly HttpClient _http;
         private readonly bool _ownsHttp;
@@ -122,6 +127,12 @@ namespace Pushq
             {
                 _http = new HttpClient { Timeout = options.Timeout };
                 _ownsHttp = true;
+            }
+            if (options.Fallback != null)
+            {
+                _fallback = options.Fallback.Snapshot();
+                _store = _fallback.Store!;
+                if (_fallback.AutoFlush) StartFlusher();
             }
         }
 
@@ -213,11 +224,16 @@ namespace Pushq
         /// With retries on, a missing TaskId is filled with a new UUIDv7 (on the wire only; the
         /// <paramref name="task"/> object is not changed) so a retried call can't create a duplicate.
         /// </summary>
-        public async Task<PushqTask> CreateTaskAsync(string queue, TaskCreate task, CancellationToken ct = default)
+        public Task<PushqTask> CreateTaskAsync(string queue, TaskCreate task, CancellationToken ct = default)
+        {
+            QueuePath(queue);
+            return CreateTaskWireAsync(queue, Wire.TaskCreate(task, _bodyOptions, NewTaskId()), null, ct);
+        }
+
+        private async Task<PushqTask> CreateTaskWireAsync(string queue, Dictionary<string, object?> wire, CallTrace? trace, CancellationToken ct)
         {
             var path = QueuePath(queue) + "/tasks";
-            var wire = Wire.TaskCreate(task, _bodyOptions, NewTaskId());
-            var reply = await ExecuteAsync(HttpMethod.Post, path, Serialize(wire), RetryClass.Safe, ct).ConfigureAwait(false);
+            var reply = await ExecuteAsync(HttpMethod.Post, path, Serialize(wire), RetryClass.Safe, ct, trace).ConfigureAwait(false);
             // An earlier attempt created the task but its response was lost.
             if (IsAlreadyExistsAfterRetry(reply) && wire.TryGetValue("task_id", out var id) && id is string s && s.Length > 0)
             {
@@ -235,16 +251,28 @@ namespace Pushq
         /// Enqueues up to 500 tasks, first creating the queue from <paramref name="createQueue"/>
         /// if it doesn't exist (an existing queue is used unchanged). Null means don't create.
         /// </summary>
-        public async Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, QueueConfig? createQueue, CancellationToken ct = default)
+        public Task<IReadOnlyList<BatchResult>> CreateTasksAsync(string queue, IEnumerable<TaskCreate> tasks, QueueConfig? createQueue, CancellationToken ct = default)
         {
+            var items = BatchItems(queue, tasks, NewTaskId, "CreateTasksAsync");
+            return CreateTasksWireAsync(queue, items, createQueue == null ? null : Wire.QueueConfig(createQueue, null), null, ct);
+        }
+
+        private List<Dictionary<string, object?>> BatchItems(string queue, IEnumerable<TaskCreate> tasks, Func<string?> newId, string method)
+        {
+            QueuePath(queue);
             if (tasks == null) throw new ArgumentNullException(nameof(tasks));
             var list = tasks.ToList();
             if (list.Any(t => t?.CreateQueue != null))
-                throw new ArgumentException("pushq: pass createQueue to CreateTasksAsync, not on a task");
-            var items = list.Select(t => Wire.TaskCreate(t, _bodyOptions, NewTaskId())).ToList();
+                throw new ArgumentException($"pushq: pass createQueue to {method}, not on a task");
+            return list.Select(t => Wire.TaskCreate(t, _bodyOptions, newId())).ToList();
+        }
+
+        private async Task<IReadOnlyList<BatchResult>> CreateTasksWireAsync(string queue, List<Dictionary<string, object?>> items,
+            Dictionary<string, object?>? createQueue, CallTrace? trace, CancellationToken ct)
+        {
             var body = new Dictionary<string, object?> { ["tasks"] = items };
-            if (createQueue != null) body["create_queue"] = Wire.QueueConfig(createQueue, null);
-            var reply = await ExecuteAsync(HttpMethod.Post, QueuePath(queue) + "/tasks:batch", Serialize(body), RetryClass.Safe, ct).ConfigureAwait(false);
+            if (createQueue != null) body["create_queue"] = createQueue;
+            var reply = await ExecuteAsync(HttpMethod.Post, QueuePath(queue) + "/tasks:batch", Serialize(body), RetryClass.Safe, ct, trace).ConfigureAwait(false);
             var results = Parse<BatchResponse>(reply).Results ?? new List<BatchResult>();
             if (reply.EarlierAttemptMayHaveRun)
             {
@@ -385,12 +413,20 @@ namespace Pushq
 
         // Sends the request, retrying per _retry and cls. Returns the final HTTP
         // response (success or not), or rethrows the last transport exception.
-        private async Task<Reply> ExecuteAsync(HttpMethod method, string path, string? json, RetryClass cls, CancellationToken ct)
+        // trace (optional) records the attempts; singleAttempt disables retries for this call.
+        private async Task<Reply> ExecuteAsync(HttpMethod method, string path, string? json, RetryClass cls, CancellationToken ct,
+            CallTrace? trace = null, bool singleAttempt = false)
         {
             var clock = Stopwatch.StartNew();
             var mayHaveRun = false;
+            var retryOptions = singleAttempt ? null : _retry;
             for (var attempt = 1; ; attempt++)
             {
+                if (trace != null)
+                {
+                    trace.Attempts = attempt;
+                    if (attempt == 1) trace.FirstAttemptAt = DateTimeOffset.UtcNow;
+                }
                 Reply? reply = null;
                 ExceptionDispatchInfo? error = null;
                 TimeSpan? retryAfter = null;
@@ -421,10 +457,11 @@ namespace Pushq
                     retryable = cls == RetryClass.Safe || notRun;
                 }
 
-                if (retryable && _retry != null)
+                if (trace != null && !notRun) trace.MayHaveApplied = true;
+                if (retryable && retryOptions != null)
                 {
-                    var delay = retryAfter ?? RetryPolicy.Backoff(_retry, attempt - 1);
-                    if (clock.Elapsed + delay <= _retry.MaxElapsed)
+                    var delay = retryAfter ?? RetryPolicy.Backoff(retryOptions, attempt - 1);
+                    if (clock.Elapsed + delay <= retryOptions.MaxElapsed)
                     {
                         mayHaveRun |= !notRun;
                         await Task.Delay(delay, ct).ConfigureAwait(false);
@@ -461,8 +498,20 @@ namespace Pushq
         }
 
         /// <summary>Disposes the HttpClient if this client created it.</summary>
+        /// <summary>
+        /// Stops the fallback flusher (waiting for a record in progress to finish) and disposes
+        /// the HttpClient if this client created it.
+        /// </summary>
         public void Dispose()
         {
+            StopFlusher();
+            if (_ownsHttp) _http.Dispose();
+        }
+
+        /// <summary>Like <see cref="Dispose"/>, but waits for the fallback flusher asynchronously.</summary>
+        public async ValueTask DisposeAsync()
+        {
+            await StopFlusherAsync().ConfigureAwait(false);
             if (_ownsHttp) _http.Dispose();
         }
     }

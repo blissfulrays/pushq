@@ -106,7 +106,11 @@ pub(crate) enum Class {
 
 impl Class {
     fn retries(self, f: &Failure) -> bool {
-        match &f.err {
+        self.retries_err(&f.err)
+    }
+
+    fn retries_err(self, err: &Error) -> bool {
+        match err {
             Error::Http(e) => {
                 if self == Class::NotSent {
                     e.is_connect()
@@ -136,12 +140,24 @@ impl Failure {
     /// Whether the request may have been processed: anything but a failure
     /// to connect (refused, DNS, TLS) or a 429.
     pub(crate) fn may_have_reached_server(&self) -> bool {
-        match &self.err {
-            Error::Http(e) => !e.is_connect(),
-            Error::Api(e) => e.status != 429,
-            _ => true,
-        }
+        may_have_reached_server(&self.err)
     }
+}
+
+/// See [`Failure::may_have_reached_server`].
+pub(crate) fn may_have_reached_server(err: &Error) -> bool {
+    match err {
+        Error::Http(e) => !e.is_connect(),
+        Error::Api(e) => e.status != 429,
+        _ => true,
+    }
+}
+
+/// Whether a failed create may be saved to the fallback store: pushq or
+/// the network failed (connection errors, timeouts, 500, 502, 503, 504,
+/// 429), which is exactly what a repeatable call is retried on.
+pub(crate) fn deferrable(err: &Error) -> bool {
+    Class::Safe.retries_err(err)
 }
 
 impl From<reqwest::Error> for Failure {
@@ -175,7 +191,7 @@ fn jitter(cap: Duration) -> Duration {
 /// 64 unpredictable bits without a dependency: SipHash keyed by the
 /// standard library's OS-seeded `RandomState`, over a process-wide counter
 /// and the clock.
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut h = RandomState::new().build_hasher();
     h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));

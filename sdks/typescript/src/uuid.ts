@@ -5,11 +5,15 @@
  * Returns a lowercase, hyphenated UUIDv7, or undefined when the runtime has
  * no Web Crypto `getRandomValues` (Node 18 without --experimental-global-webcrypto).
  */
-export function uuidv7(now: number = Date.now()): string | undefined {
+export function uuidv7(now?: number): string | undefined;
+/** With `weakRandom`, falls back to Math.random instead of returning undefined. */
+export function uuidv7(now: number | undefined, weakRandom: true): string;
+export function uuidv7(now: number = Date.now(), weakRandom = false): string | undefined {
   const c = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
-  if (typeof c?.getRandomValues !== "function") return undefined;
   const b = new Uint8Array(16);
-  c.getRandomValues(b);
+  if (typeof c?.getRandomValues === "function") c.getRandomValues(b);
+  else if (weakRandom) for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  else return undefined;
   // 48-bit big-endian timestamp. Bit operations are 32-bit, so split it.
   const hi = Math.floor(now / 2 ** 16);
   b[0] = (hi >>> 24) & 0xff;

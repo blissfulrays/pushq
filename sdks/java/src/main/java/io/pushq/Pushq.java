@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.ConnectException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -19,6 +20,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -49,8 +51,14 @@ import java.util.concurrent.TimeUnit;
  * {@link RetryPolicy} and {@link Builder#retry(RetryPolicy)}. While retries
  * are enabled, tasks created without an ID get a client-generated UUIDv7, so a
  * retried create never enqueues the task twice. Interrupting the calling thread stops retrying.
+ *
+ * <p>With a {@link Fallback} configured ({@link Builder#fallback}),
+ * {@link #enqueue} saves tasks it cannot create because pushq is unreachable
+ * or failing, and sends them later. Such a client runs a background daemon
+ * thread; {@link #close()} stops it. Closing a client without a fallback does
+ * nothing.
  */
-public final class Pushq {
+public final class Pushq implements AutoCloseable {
 
     static final String VERSION = "1.0.0";
 
@@ -62,6 +70,7 @@ public final class Pushq {
     private final Duration timeout;
     private final HttpClient http;
     private final RetryPolicy retry;
+    private final FallbackFlusher fallback;
 
     private Pushq(Builder b) {
         String url = b.baseUrl == null || b.baseUrl.trim().isEmpty() ? DEFAULT_BASE_URL : b.baseUrl.trim();
@@ -76,6 +85,10 @@ public final class Pushq {
                 .connectTimeout(b.timeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
+        this.fallback = b.fallback == null ? null : new FallbackFlusher(this, b.fallback);
+        if (this.fallback != null) {
+            this.fallback.start();
+        }
     }
 
     public static Builder builder() {
@@ -232,8 +245,11 @@ public final class Pushq {
      */
     public Task createTask(String queue, TaskCreate task) {
         Objects.requireNonNull(task, "task is required");
-        TaskCreate toSend = retry.isEnabled() ? task.withGeneratedId() : task;
-        Exchange ex = exchange(jsonRequest("POST", queuePath(queue) + "/tasks", toSend), RetryMode.SAFE);
+        return createTask(queue, retry.isEnabled() ? task.withGeneratedId() : task, null);
+    }
+
+    private Task createTask(String queue, TaskCreate toSend, Track track) {
+        Exchange ex = exchange(jsonRequest("POST", queuePath(queue) + "/tasks", toSend), RetryMode.SAFE, track);
         if (ex.retried() && ex.status() == 409) {
             PushqException conflict = toException(ex.response);
             if (conflict.isCode("already_exists")) {
@@ -277,12 +293,17 @@ public final class Pushq {
             }
             toSend.add(t == null || !retry.isEnabled() ? t : t.withGeneratedId());
         }
+        return createTasks(queue, toSend, createQueue, null);
+    }
+
+    private List<BatchResult> createTasks(String queue, List<TaskCreate> toSend, QueueConfig createQueue,
+                                          Track track) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("tasks", toSend);
         if (createQueue != null) {
             body.put("create_queue", createQueue);
         }
-        Exchange ex = exchange(jsonRequest("POST", queuePath(queue) + "/tasks:batch", body), RetryMode.SAFE);
+        Exchange ex = exchange(jsonRequest("POST", queuePath(queue) + "/tasks:batch", body), RetryMode.SAFE, track);
         JsonNode root = parse(ex, JsonNode.class);
         JsonNode results = root == null ? null : root.get("results");
         if (results == null || results.isNull()) {
@@ -319,6 +340,154 @@ public final class Pushq {
             }
         }
         return out;
+    }
+
+    // ---------------------------------------------------------------- fallback
+
+    /**
+     * Like {@link #createTask}, but if pushq is unreachable or failing (a
+     * connection error or timeout, 429, 500, 502, 503 or 504 once the
+     * automatic retries are spent) and a {@link Fallback} is configured, the
+     * task is saved to the fallback store and sent later: the result is then
+     * {@link EnqueueResult.Status#DEFERRED} instead of an exception. Any other
+     * error (400, 401, 404, 409, invalid input, interruption) is thrown as by
+     * {@code createTask} and nothing is saved.
+     *
+     * <p>A task without an ID always gets a client-generated UUIDv7 (even with
+     * retries disabled), so a later send can never create it twice; the ID is
+     * in the result either way. A relative {@code delaySeconds} /
+     * {@code expireAfterSeconds} is saved as the absolute time it meant when
+     * this call started.
+     *
+     * <p>If saving fails (store error, {@link StoreFullException}) the
+     * original {@link PushqException} is thrown with the store error attached
+     * as suppressed, and the store error goes to {@code onError}. Without a
+     * fallback configured this behaves like {@code createTask}.
+     */
+    public EnqueueResult enqueue(String queue, TaskCreate task) {
+        Objects.requireNonNull(task, "task is required");
+        Objects.requireNonNull(queue, "queue name is required");
+        TaskCreate toSend = task.withGeneratedId();
+        Instant firstAttempt = Instant.now();
+        Track track = new Track();
+        try {
+            return EnqueueResult.created(createTask(queue, toSend, track), toSend.getTaskId());
+        } catch (PushqException e) {
+            if (fallback == null || !track.deferrable(e)) {
+                throw e;
+            }
+            return fallback.defer(queue, toSend, null, firstAttempt, track.mayHaveReached, track.attempts, e,
+                    false, null);
+        }
+    }
+
+    /** Like {@link #enqueueTasks(String, List, QueueConfig)} without creating the queue. */
+    public List<EnqueueResult> enqueueTasks(String queue, List<TaskCreate> tasks) {
+        return enqueueTasks(queue, tasks, null);
+    }
+
+    /**
+     * Batch version of {@link #enqueue}: one {@code tasks:batch} request,
+     * results in request order. If the whole request fails in a deferrable
+     * way, every task is saved as its own record ({@code createQueue}
+     * included) and returned as deferred. Items pushq answers with the
+     * per-item code {@code internal} are saved and returned as deferred too;
+     * other per-item errors come back as {@link EnqueueResult.Status#ERROR}
+     * and are not saved. Non-deferrable whole-request errors are thrown.
+     *
+     * <p>If saving fails during a whole-request deferral, the records this
+     * call already saved are deleted again and the original error is thrown
+     * (store error attached as suppressed): an exception means nothing was
+     * deferred. An {@code internal} item that cannot be saved is returned as
+     * {@code ERROR} with {@link EnqueueResult#getError()} set.
+     */
+    public List<EnqueueResult> enqueueTasks(String queue, List<TaskCreate> tasks, QueueConfig createQueue) {
+        Objects.requireNonNull(tasks, "tasks is required");
+        Objects.requireNonNull(queue, "queue name is required");
+        List<TaskCreate> toSend = new ArrayList<>(tasks.size());
+        for (TaskCreate t : tasks) {
+            Objects.requireNonNull(t, "tasks must not contain null");
+            if (t.getCreateQueue() != null) {
+                throw new IllegalArgumentException(
+                        "pushq: pass createQueue to enqueueTasks, not on a task");
+            }
+            toSend.add(t.withGeneratedId());
+        }
+        Instant firstAttempt = Instant.now();
+        Track track = new Track();
+        List<BatchResult> results;
+        try {
+            results = createTasks(queue, toSend, createQueue, track);
+        } catch (PushqException e) {
+            if (fallback == null || !track.deferrable(e)) {
+                throw e;
+            }
+            return fallback.deferAll(queue, toSend, createQueue, firstAttempt, track.mayHaveReached,
+                    track.attempts, e);
+        }
+        EnqueueResult[] out = new EnqueueResult[toSend.size()];
+        for (BatchResult r : results) {
+            int idx = r == null ? -1 : r.getIndex();
+            if (idx < 0 || idx >= out.length) {
+                continue;
+            }
+            String id = toSend.get(idx).getTaskId();
+            BatchResult.Error err = r.getError();
+            if (err == null) {
+                out[idx] = EnqueueResult.created(r.getTask(), id);
+            } else if (fallback != null && "internal".equals(err.getCode())) {
+                PushqException cause = new PushqException(500, err.getCode(), err.getDetail());
+                out[idx] = fallback.defer(queue, toSend.get(idx), createQueue, firstAttempt, true,
+                        track.attempts, cause, true, err);
+            } else {
+                out[idx] = EnqueueResult.failed(id, err, null);
+            }
+        }
+        for (int i = 0; i < out.length; i++) {
+            if (out[i] == null) {
+                out[i] = EnqueueResult.failed(toSend.get(i).getTaskId(), null,
+                        new PushqException("pushq: no result for batch item " + i, null));
+            }
+        }
+        return Arrays.asList(out);
+    }
+
+    /**
+     * Send what is in the fallback store now (one pass; see {@link Fallback}).
+     * Safe to call while the background thread is flushing: passes in one
+     * client run one at a time, and store claims keep clients from sending
+     * the same record at once. Returns an empty report without a fallback.
+     */
+    public FlushReport flush() {
+        return fallback == null ? new FlushReport(0, 0, 0, 0, false) : fallback.flush(false);
+    }
+
+    /**
+     * The number of tasks in the fallback store (0 without a fallback).
+     *
+     * @throws UncheckedIOException if the store cannot be listed
+     */
+    public int pendingCount() {
+        if (fallback == null) {
+            return 0;
+        }
+        try {
+            return fallback.store().list().size();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Stop the fallback's background thread: a record being sent is
+     * finished, no new one is started. Tasks still in the store stay there
+     * for the next client (or {@link #flush()}, which still works). Idempotent.
+     */
+    @Override
+    public void close() {
+        if (fallback != null) {
+            fallback.close();
+        }
     }
 
     /** Get a task (basic view). {@code GET /v1/queues/{queue}/tasks/{id}}. */
@@ -381,12 +550,12 @@ public final class Pushq {
 
     // ---------------------------------------------------------------- plumbing
 
-    private String queuePath(String name) {
+    String queuePath(String name) {
         Objects.requireNonNull(name, "queue name is required");
         return "/v1/queues/" + encodeSegment(name);
     }
 
-    private String taskPath(String queue, String taskId) {
+    String taskPath(String queue, String taskId) {
         Objects.requireNonNull(taskId, "task id is required");
         return queuePath(queue) + "/tasks/" + encodeSegment(taskId);
     }
@@ -424,6 +593,66 @@ public final class Pushq {
         int status() {
             return response.statusCode();
         }
+    }
+
+    /**
+     * What happened across the attempts of one call, for {@link #enqueue}'s
+     * decision whether to defer and its record's {@code may_have_applied}.
+     */
+    static final class Track {
+        /** Any attempt, the final one included, could have reached the server. */
+        boolean mayHaveReached;
+        /** The call ended with a transport failure (connection error, timeout). */
+        boolean transportFailure;
+        /** HTTP attempts made. */
+        int attempts;
+
+        /**
+         * Whether {@code e}, thrown by the tracked call, is retryable-class:
+         * transport failure, 429, 500, 502, 503 or 504.
+         */
+        boolean deferrable(PushqException e) {
+            if (transportFailure) {
+                return true;
+            }
+            int s = e.getStatus();
+            return s == 429 || s == 500 || s == 502 || s == 503 || s == 504;
+        }
+    }
+
+    /** One attempt, no retries (the fallback flusher retries on its own schedule). */
+    HttpResponse<byte[]> sendOnce(String method, String pathAndQuery, byte[] jsonBody)
+            throws IOException, InterruptedException {
+        HttpRequest.Builder rb = requestBuilder(pathAndQuery);
+        if (jsonBody != null) {
+            rb.header("Content-Type", "application/json")
+                    .method(method, HttpRequest.BodyPublishers.ofByteArray(jsonBody));
+        } else {
+            rb.method(method, HttpRequest.BodyPublishers.noBody());
+        }
+        return http.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    /** The exact JSON body {@code POST .../tasks} gets for {@code task}, with {@code createQueue} added. */
+    static ObjectNode taskRequestBody(TaskCreate task, QueueConfig createQueue) {
+        try {
+            ObjectNode node = (ObjectNode) Json.MAPPER.readTree(Json.MAPPER.writeValueAsBytes(task));
+            if (createQueue != null) {
+                node.set("create_queue", Json.MAPPER.valueToTree(createQueue));
+            }
+            return node;
+        } catch (IOException e) {
+            throw new PushqException("failed to serialize request body: " + e.getMessage(), e);
+        }
+    }
+
+    Duration timeout() {
+        return timeout;
+    }
+
+    /** For tests: whether the fallback's background thread (if any) has stopped. */
+    boolean isFlusherStopped() {
+        return fallback == null || fallback.isTerminated();
     }
 
     private HttpRequest request(String method, String pathAndQuery) {
@@ -497,12 +726,18 @@ public final class Pushq {
      * (or the last one once the budget is spent) and on interruption.
      */
     private Exchange exchange(HttpRequest req, RetryMode mode) {
+        return exchange(req, mode, null);
+    }
+
+    private Exchange exchange(HttpRequest req, RetryMode mode, Track track) {
+        Track t = track != null ? track : new Track();
         long start = System.nanoTime();
         long budget = retry.isEnabled() ? retry.getMaxElapsed().toNanos() : 0;
         boolean mayHaveReached = false;
         for (int attempt = 1; ; attempt++) {
             HttpResponse<byte[]> resp = null;
             IOException failure = null;
+            t.attempts++;
             try {
                 resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
             } catch (IOException e) {
@@ -514,13 +749,13 @@ public final class Pushq {
             long delay;
             if (failure != null) {
                 if (mode != RetryMode.SAFE && !definitelyNotSent(failure)) {
-                    throw transportFailure(req, failure);
+                    throw transportFailure(req, failure, t, mayHaveReached);
                 }
                 delay = backoffNanos(attempt - 1);
             } else {
                 int status = resp.statusCode();
                 if (!retryableStatus(status, mode)) {
-                    return new Exchange(resp, mayHaveReached);
+                    return finalResponse(resp, t, mayHaveReached);
                 }
                 Long retryAfter = status == 429 || status == 503 ? retryAfterNanos(resp) : null;
                 delay = retryAfter != null ? retryAfter : backoffNanos(attempt - 1);
@@ -529,9 +764,9 @@ public final class Pushq {
             long elapsed = System.nanoTime() - start;
             if (budget <= 0 || elapsed + delay > budget) {
                 if (failure != null) {
-                    throw transportFailure(req, failure);
+                    throw transportFailure(req, failure, t, mayHaveReached);
                 }
-                return new Exchange(resp, mayHaveReached);
+                return finalResponse(resp, t, mayHaveReached);
             }
             if (failure != null ? !definitelyNotSent(failure) : resp.statusCode() != 429) {
                 mayHaveReached = true;
@@ -542,6 +777,19 @@ public final class Pushq {
                 throw interrupted(req, e);
             }
         }
+    }
+
+    private static Exchange finalResponse(HttpResponse<byte[]> resp, Track t, boolean earlierMayHaveReached) {
+        int s = resp.statusCode();
+        t.mayHaveReached = earlierMayHaveReached || s == 500 || s == 502 || s == 503 || s == 504;
+        return new Exchange(resp, earlierMayHaveReached);
+    }
+
+    private static PushqException transportFailure(HttpRequest req, IOException e, Track t,
+                                                   boolean earlierMayHaveReached) {
+        t.transportFailure = true;
+        t.mayHaveReached = earlierMayHaveReached || !definitelyNotSent(e);
+        return transportFailure(req, e);
     }
 
     private static boolean retryableStatus(int status, RetryMode mode) {
@@ -618,7 +866,7 @@ public final class Pushq {
     }
 
     /** The error for a non-2xx response, or null for 2xx. */
-    private static PushqException toException(HttpResponse<byte[]> resp) {
+    static PushqException toException(HttpResponse<byte[]> resp) {
         int status = resp.statusCode();
         if (status / 100 == 2) {
             return null;
@@ -688,6 +936,7 @@ public final class Pushq {
         private Duration timeout = Duration.ofSeconds(30);
         private RetryPolicy retry = RetryPolicy.DEFAULT;
         private HttpClient httpClient;
+        private Fallback fallback;
 
         private Builder() {
         }
@@ -739,6 +988,15 @@ public final class Pushq {
          */
         public Builder httpClient(HttpClient httpClient) {
             this.httpClient = httpClient;
+            return this;
+        }
+
+        /**
+         * Save tasks {@link Pushq#enqueue} cannot create while pushq is down
+         * and send them later (off by default). Null disables it.
+         */
+        public Builder fallback(Fallback fallback) {
+            this.fallback = fallback;
             return this;
         }
 

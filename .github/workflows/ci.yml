@@ -91,7 +91,14 @@ jobs:
       # Catches broken ESM/CJS type resolution before it reaches npm, where
       # a published version can never be corrected — only superseded.
       - run: cd sdks/typescript && npm run check:exports
-      - run: cd sdks/typescript && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq npm test
+      # S3 emulator for the fallback store's S3 tests (supports conditional
+      # writes). A venv because the runner's system Python is externally managed.
+      - name: Start moto (S3 emulator)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
+      - run: cd sdks/typescript && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 npm test
 
   sdk-python:
     # Pinned: ubuntu-latest (26.04) has no Python 3.9 builds, and the SDK
@@ -111,8 +118,15 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "${{ matrix.python-version }}" }
       - run: go build -o pushq ./cmd/pushq
-      - run: cd sdks/python && pip install -e ".[dev]"
-      - run: cd sdks/python && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq pytest -q
+      # S3 emulator for the fallback store's S3 tests (supports conditional
+      # writes). A venv because the runner's system Python is externally managed.
+      - name: Start moto (S3 emulator)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
+      - run: cd sdks/python && pip install -e ".[dev,s3]"
+      - run: cd sdks/python && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 pytest -q
       # The SDK is fully annotated; without py.typed shipping correctly,
       # consumers' type checkers silently ignore all of it.
       - name: Verify types are visible to consumers (PEP 561)
@@ -132,8 +146,25 @@ jobs:
       - uses: actions/setup-go@v5
         with: { go-version: "1.26" }
       - run: go build -o pushq ./cmd/pushq
-      # Unit tests plus end-to-end retry tests against the real server.
-      - run: cd sdks/go && go vet ./... && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq go test -race ./...
+      # S3 emulator for the fallback store's S3 tests (supports conditional
+      # writes). A venv because the runner's system Python is externally managed.
+      - name: Start moto (S3 emulator)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
+      # Unit tests plus end-to-end tests against the real server. s3store and
+      # internal/e2es3 are nested modules, so `./...` doesn't reach them.
+      - name: Test (core, s3store, e2es3)
+        env:
+          PUSHQ_BIN: ${{ github.workspace }}/pushq
+          PUSHQ_S3_ENDPOINT: http://127.0.0.1:5000
+        run: |
+          cd sdks/go
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./... && go test -race ./...
+          (cd s3store && go vet ./... && go test -race ./...)
+          (cd internal/e2es3 && go vet ./... && go test -race ./...)
 
   sdk-dotnet:
     runs-on: ubuntu-latest
@@ -144,10 +175,18 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: "10.0.x" }
       - run: go build -o pushq ./cmd/pushq
+      # S3 emulator for the fallback store's S3 tests (supports conditional
+      # writes). A venv because the runner's system Python is externally managed.
+      - name: Start moto (S3 emulator)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
       # Unit tests plus integration tests against the real server.
       - run: cd sdks/dotnet && dotnet test tests/Pushq.Tests
         env:
           PUSHQ_BIN: ${{ github.workspace }}/pushq
+          PUSHQ_S3_ENDPOINT: http://127.0.0.1:5000
       # Pack exactly as the release does and check what consumers would get.
       - name: Verify publishable package
         run: |
@@ -160,6 +199,15 @@ jobs:
           done
           test -f out/Pushq.0.0.0-ci.snupkg || { echo "symbols package missing"; exit 1; }
           echo "package OK: netstandard2.0 + net10.0, docs, README, license, symbols"
+
+          dotnet pack src/Pushq.S3 -c Release -p:Version=0.0.0-ci -o out
+          PKG=out/Pushq.S3.0.0.0-ci.nupkg
+          LIST=$(unzip -l "$PKG")
+          for f in lib/netstandard2.0/Pushq.S3.dll lib/netstandard2.0/Pushq.S3.xml lib/net10.0/Pushq.S3.dll lib/net10.0/Pushq.S3.xml README.md LICENSE; do
+            echo "$LIST" | grep -q " $f\$" || { echo "$f missing from Pushq.S3 package"; exit 1; }
+          done
+          test -f out/Pushq.S3.0.0.0-ci.snupkg || { echo "Pushq.S3 symbols package missing"; exit 1; }
+          echo "Pushq.S3 package OK"
 
   sdk-java:
     runs-on: ubuntu-latest
@@ -176,7 +224,14 @@ jobs:
         # Cache ~/.m2 so every run doesn't re-download all plugins from
         # Maven Central, which rate-limits (429) GitHub's shared runner IPs.
         with: { distribution: temurin, java-version: "21", cache: maven }
-      - run: cd sdks/java && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq mvn -q --batch-mode package
+      # S3 emulator for the fallback store's S3 tests (supports conditional
+      # writes). A venv because the runner's system Python is externally managed.
+      - name: Start moto (S3 emulator)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
+      - run: cd sdks/java && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 mvn -q --batch-mode package
       # Exercise the release profile (sources + javadoc jars) on every PR.
       # Javadoc errors are otherwise only discovered on release day.
       - run: cd sdks/java && mvn -q --batch-mode -P release -DskipTests -Dgpg.skip=true package
@@ -212,7 +267,15 @@ jobs:
       - run: cd sdks/rust && cargo clippy --all-targets --all-features -- -D warnings
       # Unit, wire-format and doc tests, plus end-to-end tests against the
       # real server.
-      - run: cd sdks/rust && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq cargo test
+      # S3 emulator for the fallback store's S3 tests (supports conditional
+      # writes). A venv because the runner's system Python is externally managed.
+      - name: Start moto (S3 emulator)
+        run: |
+          python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q "moto[server]==5.2.7"
+          (/tmp/moto/bin/moto_server -p 5000 >/tmp/moto.log 2>&1 &)
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5000/ >/dev/null && break; sleep 1; done
+      - run: cd sdks/rust && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 cargo test --all-features
+      - run: cd sdks/rust && cargo test
       - run: cd sdks/rust && cargo check --no-default-features --features native-tls
       - run: cd sdks/rust && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
       # Packages exactly what crates.io would get and builds it from the

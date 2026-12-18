@@ -11,6 +11,8 @@ concurrency caps, and Cloud Tasks-compatible retry semantics.
   problem+json `code` and `detail`.
 - Failed requests that are pushq's or the network's fault are retried
   automatically, without ever creating a task twice (see [Retries](#retries)).
+- Optional [fallback store](#fallback-store): `enqueue` saves tasks while
+  pushq is down and sends them later.
 - `Webhooks` implements Standard Webhooks signing and verification for
   deliveries signed with a queue `signing_secret`.
 
@@ -291,6 +293,137 @@ Retries are configured per client; to make a single call without them, use a
 second client built with `.noRetry()`. A client without retries sends tasks
 without an ID as-is, so the server assigns their IDs.
 
+## Fallback store
+
+Retries cover short blips. For longer outages you can opt in to a fallback
+store: `enqueue` works like `createTask`, but when the task can't be created
+because pushq is unreachable or failing (connection error or timeout, 429,
+500, 502, 503 or 504 after the retries above), it saves the task and returns
+`DEFERRED` instead of throwing. The client sends saved tasks later. Client
+errors (400, 401, 403, 404, 409, invalid input) and interruption are thrown
+as usual and never saved.
+
+```java
+Pushq client = Pushq.builder()
+    .apiKey(System.getenv("PUSHQ_API_KEY"))
+    .fallback(Fallback.builder(new DirectoryStore(Paths.get("/var/lib/myapp/pushq")))
+        // .maxAge(Duration.ofHours(24))         // drop older records (default 24h)
+        // .pollInterval(Duration.ofSeconds(60)) // idle check; ZERO = no idle polling
+        // .autoFlush(false)                     // no background thread; call flush()
+        .onDeferred((info, err) -> log.warn("pushq down, saved {}", info.getTaskId()))
+        .onDropped((info, reason, err) -> log.error("dropped {}: {}", info.getTaskId(), reason))
+        .onError(err -> log.error("pushq fallback", err))
+        .build())
+    .build();
+
+EnqueueResult r = client.enqueue("emails", task);
+if (r.isDeferred()) {
+    // saved; r.getTaskId() is the ID it will have, r.getError() why it was deferred
+}
+List<EnqueueResult> rs = client.enqueueTasks("emails", tasks); // CREATED / DEFERRED / ERROR per item
+```
+
+Use `createTask` where the caller must know the task exists right now (for
+example to show its state), and `enqueue` where "it will be created" is
+enough. Every task `enqueue` handles gets an ID (a UUIDv7 unless you set one)
+even with retries disabled, so sending it later never creates it twice. A
+relative `delaySeconds`/`expireAfterSeconds` is saved as the absolute time it
+meant when `enqueue` was called.
+
+If saving fails (disk error, store full) `enqueue` throws the original
+`PushqException` with the store error attached as suppressed. For
+`enqueueTasks`, an exception means nothing was saved.
+
+**Sending saved tasks.** A background daemon thread sends them: when the
+client is built (recovering what an earlier process saved), about a second
+after a deferral (then backing off 1s, 2s, 4s, ... up to the poll interval
+while pushq is still down), and every poll interval. It never keeps the JVM
+alive. `client.flush()` runs a pass on demand and returns a `FlushReport`
+(delivered, dropped, remaining, errors); `client.pendingCount()` counts saved
+tasks. `client.close()` stops the background thread (`Pushq` is
+`AutoCloseable`). **Short-lived processes** (CLIs, batch jobs) should call
+`flush()` before exiting, as the background thread dies with the JVM.
+
+A pass sends each record once. Created, or already there (an earlier attempt
+got through) means delivered; 429/5xx/connection errors stop the pass until
+later; 401/403 keep the record and report `onError`; any other 4xx drops it
+(`onDropped` reason `rejected: <code>`).
+
+**Retention.** Records older than `maxAge` (default 24 hours) are dropped
+(reason `max_age`), as are tasks whose `expiresAt` has passed (`expired`).
+Hook `onDropped` to log or alert. A record that may already have reached pushq
+is looked up before being re-sent once it is older than `dedupCheckAfter`
+(default 50 minutes), because pushq only remembers task IDs for a while.
+
+### DirectoryStore
+
+`new DirectoryStore(path)` keeps one JSON file per task in a local directory
+(created with mode 0700; files are 0600 and written atomically). Limits default
+to 10,000 records and 100 MiB (`new DirectoryStore(path, maxRecords,
+maxBytes)`); beyond them `enqueue` throws. Don't use it on serverless
+platforms or containers whose disk doesn't outlive them: use `S3Store` or your
+own store there.
+
+### S3Store
+
+`io.pushq.s3.S3Store` needs the AWS SDK, which the pushq artifact declares
+optional, so add it yourself (2.29.20 or later):
+
+```xml
+<dependency>
+  <groupId>software.amazon.awssdk</groupId>
+  <artifactId>s3</artifactId>
+  <version>2.58.0</version>
+</dependency>
+```
+
+```java
+S3Store store = S3Store.builder()
+    .bucket("my-bucket")
+    .prefix("pushq/")        // default; records at pushq/pending/, locks at pushq/locks/
+    .client(myS3Client)      // default S3Client.create(): standard credential/region chain
+    .sse("aws:kms")          // or "AES256"; default none
+    .kmsKeyId("alias/pushq") // optional, with aws:kms
+    // .maxRecords(10_000)   // default unlimited
+    .build();
+```
+
+IAM policy for the client:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::my-bucket/pushq/*" },
+    { "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::my-bucket",
+      "Condition": { "StringLike": { "s3:prefix": "pushq/*" } } }
+  ]
+}
+```
+
+Locks use S3 conditional writes. On an S3-compatible service without them the
+store falls back to plain writes; pushq's task-ID dedup then still keeps a
+task from being created twice.
+
+### Sharing a store, custom stores
+
+Several processes, and clients in pushq's other SDKs, can share one store: the
+record format is the same in every language, and a per-record lock keeps two
+clients from sending the same record at once. Records are only sent by clients
+with the same base URL as the one that saved them. To keep records elsewhere
+(a database, Redis), implement `FallbackStore` (`put`, `get`, `list`,
+`delete`, `tryClaim`, `release`, all byte-oriented; `FallbackLock` has the
+shared lock format).
+
+**Security.** Records contain task bodies and headers, and any `createQueue`
+config including signing secrets (never the API key). `DirectoryStore` is
+readable only by the owning user; on S3 use server-side encryption and a
+tight bucket policy.
+
 ## More operations
 
 ```java
@@ -325,4 +458,8 @@ mvn package  # builds target/pushq-1.0.0-SNAPSHOT.jar
 
 # also run the end-to-end tests against a real server binary
 PUSHQ_BIN=/path/to/pushq mvn test
+
+# and the S3Store tests against an S3 emulator (moto supports conditional writes)
+pip install 'moto[server]' && moto_server -p 5000 &
+PUSHQ_BIN=/path/to/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 mvn test
 ```

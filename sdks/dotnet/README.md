@@ -13,6 +13,8 @@ rate limits, concurrency caps, and Cloud Tasks-compatible retries.
   `Status` and `Detail`.
 - Retries failures caused by pushq or the network automatically, without
   ever enqueuing a task twice (see [Retries](#retries)).
+- Optional fallback store: tasks that can't be sent while pushq is down are
+  kept on disk or in S3 and sent later (see [Fallback store](#fallback-store)).
 - `Webhooks` verifies deliveries signed with a queue's signing secret
   (Standard Webhooks, constant-time). Every failure, including a malformed
   `whsec_` secret, is a `WebhookVerificationException`.
@@ -211,6 +213,117 @@ using var pushq = new PushqClient(new PushqClientOptions
 
 `Timeout` (or your own `HttpClient`'s timeout) applies to each attempt.
 
+### Fallback store
+
+Retries cover short blips. For longer outages, turn on a fallback store and
+call `EnqueueAsync` instead of `CreateTaskAsync`: when pushq is unreachable or
+failing (connection errors, timeouts, `429`, `500`, `502`, `503`, `504`, after
+the retries above), the task is saved in the store and the client sends it
+later. Client errors (`400`, `401`, `404`, `409`, …), invalid arguments and
+cancellation are never saved; they throw exactly like `CreateTaskAsync`.
+
+```csharp
+using var pushq = new PushqClient(new PushqClientOptions
+{
+    ApiKey = apiKey,
+    Fallback = new FallbackOptions
+    {
+        Store = new DirectoryStore("/var/lib/myapp/pushq-fallback"),
+        OnDropped = (info, reason, error) => logger.LogWarning("pushq task {Id} dropped: {Reason}", info.TaskId, reason),
+        OnError = e => logger.LogError(e, "pushq fallback store"),
+    },
+});
+
+EnqueueResult r = await pushq.EnqueueAsync("emails", new TaskCreate { Path = "/send", JsonBody = new { to = "a@example.com" } });
+if (r.Status == EnqueueStatus.Deferred)
+    logger.LogInformation("pushq unavailable ({Error}); task {Id} will be sent later", r.Error!.Message, r.TaskId);
+```
+
+- `EnqueueAsync` returns `Created` (with the task) or `Deferred` (with the
+  task ID and the error that caused it). Every task gets an ID before the first
+  attempt (a UUIDv7 unless you set `TaskId`, even with retries off), so a later
+  replay can never create a duplicate. A `Delay`/`ExpireAfter` is saved as an
+  absolute `schedule_time`/`expires_at` measured from the first attempt, so a
+  late replay keeps your intent.
+- `EnqueueTasksAsync` does the same for batches: if the whole request fails,
+  every item is saved (all or nothing); items pushq answers with an `internal`
+  error are saved too; other per-item errors come back as `Failed`.
+- If the store can't save the task (for example `StoreFullException`),
+  `EnqueueAsync` throws the original pushq error, with the store error in
+  `e.Data["pushq.fallback_store_error"]` and passed to `OnError`.
+- Without a fallback store, `EnqueueAsync` is `CreateTaskAsync` returning a
+  `Created` result.
+
+**Sending saved tasks.** A background flusher runs a pass at startup, about a
+second after a deferral (then backing off 1s, 2s, 4s, … while pushq is still
+down) and every `PollInterval` (60s; `TimeSpan.Zero` disables the idle poll).
+Each pass sends records one at a time with a single attempt and stops at the
+first failure caused by pushq. `401`/`403` keep the record and stop (a
+configuration problem; reported to `OnError`); other client errors drop it
+(`OnDropped` with `"rejected: <code>"`, e.g. `"rejected: invalid_argument"`).
+A record that may already have reached pushq and is older than
+`DedupCheckAfter` (50 minutes) is looked up first, so it isn't created again
+after pushq's dedup window. `AutoFlush = false` turns the background flusher
+off. `Dispose`/`DisposeAsync` (or `StopFlusherAsync`, which keeps the client
+usable) stops it, waiting for a record in progress.
+
+**Short-lived processes** (CLI tools, jobs, functions) should call
+`await pushq.FlushAsync()` before exiting; it returns a `FlushReport`
+(`Delivered`, `Dropped`, `Remaining`, `Errors`). `PendingCountAsync()` counts
+saved records.
+
+**Retention.** Records older than `MaxAge` (24 hours) are dropped
+(`OnDropped` with `"max_age"`), as are tasks past their `ExpiresAt`
+(`"expired"`). Nothing is dropped because pushq was unreachable.
+
+**Where to keep records.** `DirectoryStore(path, maxRecords: 10000, maxBytes: 100 MiB)`
+writes one file per task (atomically, mode `0600`, in a `0700` directory)
+and suits servers and VMs with a persistent disk. On serverless platforms or
+containers with ephemeral disks, use S3 (below) or your own `IFallbackStore`.
+
+```bash
+dotnet add package Pushq.S3
+```
+
+```csharp
+using Amazon.S3;
+using Pushq.S3;
+
+var store = new S3Store(new AmazonS3Client(), "my-bucket", new S3StoreOptions
+{
+    Prefix = "pushq/",                // default
+    ServerSideEncryption = "aws:kms", // or "AES256"; KmsKeyId = "alias/…" for your own key
+    // MaxRecords = 10000,            // default unlimited
+});
+```
+
+`new S3Store("my-bucket")` builds a client from the standard AWS credential
+and region chain. Records live at `<prefix>pending/<key>.json` and claim locks
+at `<prefix>locks/<key>.lock`; claims use S3 conditional writes. The IAM
+policy needs:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::my-bucket/pushq/*" },
+    { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::my-bucket",
+      "Condition": { "StringLike": { "s3:prefix": "pushq/*" } } }
+  ]
+}
+```
+
+**Sharing a store.** Several processes, and clients written in any pushq SDK
+(the record format is shared), can use one directory or bucket prefix. Claims
+keep two clients from sending the same record at once, and pushq's task-ID
+dedup makes a rare double send harmless. Each client only sends records saved
+for its own base URL.
+
+**Security.** Records contain task bodies, headers and any `CreateQueue`
+config, including signing secrets (never your API key). Keep the directory
+private (it is created `0700`) and use server-side encryption on S3.
+
 ### With IHttpClientFactory
 
 ```csharp
@@ -255,4 +368,6 @@ schedules a retry; `429`/`503` with `Retry-After` slow the whole queue down.
 ```bash
 dotnet test tests/Pushq.Tests                       # unit tests
 PUSHQ_BIN=/path/to/pushq dotnet test tests/Pushq.Tests  # + integration tests against a real server
+# + S3 fallback store tests against an S3 emulator (moto: pip install 'moto[server]'; moto_server -p 5000)
+PUSHQ_BIN=/path/to/pushq PUSHQ_S3_ENDPOINT=http://127.0.0.1:5000 dotnet test tests/Pushq.Tests
 ```

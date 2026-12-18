@@ -23,7 +23,16 @@ from pushq import (
 )
 
 BIN = os.environ.get("PUSHQ_BIN")
-PORT = 18345
+
+
+def _free_port() -> int:
+    # A fixed port collided with other test suites running at the same time.
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+PORT = _free_port()
 
 pytestmark = pytest.mark.skipif(not BIN, reason="PUSHQ_BIN not set")
 

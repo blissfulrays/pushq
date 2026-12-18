@@ -1,5 +1,8 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use chrono::Utc;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Method;
@@ -7,7 +10,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, Error, Result};
-use crate::retry::{Class, Failure, RetryConfig, parse_retry_after, uuid_v7};
+use crate::fallback::{
+    self, BatchEnqueueResult, EnqueueResult, Fallback, FlushReport, Record, batch_error,
+    item_error, short_error,
+};
+use crate::retry::{Class, Failure, RetryConfig, deferrable, parse_retry_after, uuid_v7};
 use crate::types::*;
 
 /// The hosted pushq API, used unless you set a base URL.
@@ -38,6 +45,7 @@ pub struct Client {
     api_key: Option<String>,
     http: reqwest::Client,
     retry: RetryConfig,
+    fallback: Option<Arc<fallback::Shared>>,
 }
 
 /// Configures a [`Client`]. Start with [`Client::builder`].
@@ -48,6 +56,7 @@ pub struct ClientBuilder {
     timeout: Option<Duration>,
     http: Option<reqwest::Client>,
     retry: Option<RetryConfig>,
+    fallback: Option<Fallback>,
 }
 
 impl ClientBuilder {
@@ -91,6 +100,18 @@ impl ClientBuilder {
         self.retry(RetryConfig::DISABLED)
     }
 
+    /// Saves tasks that [`Client::enqueue`] can't create because pushq is
+    /// unreachable or failing, and sends them later. Off by default. See
+    /// [`Fallback`].
+    ///
+    /// The background flusher starts here if the builder runs inside a
+    /// Tokio runtime (and [`Fallback::auto_flush`] is on); otherwise call
+    /// [`Client::flush`] yourself.
+    pub fn fallback(mut self, fallback: Fallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
     /// Builds the client. Fails only if the HTTP client can't be created
     /// (for example, the TLS backend fails to initialize).
     pub fn build(self) -> Result<Client> {
@@ -106,11 +127,19 @@ impl ClientBuilder {
                 .user_agent(concat!("pushq-rust/", env!("CARGO_PKG_VERSION")))
                 .build()?,
         };
-        Ok(Client {
+        let client = Client {
             base_url: base,
             api_key: self.api_key,
             http,
             retry: self.retry.unwrap_or_default(),
+            fallback: None,
+        };
+        Ok(match self.fallback {
+            Some(cfg) => Client {
+                fallback: Some(fallback::Shared::start(cfg, &client)),
+                ..client
+            },
+            None => client,
         })
     }
 }
@@ -294,20 +323,260 @@ impl Client {
     pub async fn create_task(&self, queue: &str, task: &TaskCreate) -> Result<Task> {
         check_task(task).map_err(Error::InvalidArgument)?;
         let task = self.with_id(task);
-        let (res, maybe_done) = self
-            .call(
+        self.create_one(queue, &task).await.0
+    }
+
+    /// `create_task` after the checks: also says how the call went.
+    async fn create_one(&self, queue: &str, task: &TaskCreate) -> (Result<Task>, Call) {
+        let call = self
+            .call_full(
                 Class::Safe,
                 Method::POST,
                 &format!("/v1/queues/{}/tasks", esc(queue)),
-                Some(&*task),
+                Some(task),
             )
             .await;
-        match res {
-            Err(e) if maybe_done && e.is_code("already_exists") => {
+        let res = match call.res {
+            Err(e) if call.maybe_done && e.is_code("already_exists") => {
                 let id = task.task_id.as_deref().unwrap_or_default();
                 self.get_task(queue, id).await.map_err(|_| e)
             }
-            res => decode(res?),
+            Err(e) => Err(e),
+            Ok(b) => decode(b),
+        };
+        let call = Call {
+            res: Ok(bytes::Bytes::new()),
+            ..call
+        };
+        (res, call)
+    }
+
+    /// Like [`create_task`](Self::create_task), but with a fallback store
+    /// configured ([`ClientBuilder::fallback`]), a task that can't be
+    /// created because pushq is unreachable or failing (connection errors,
+    /// timeouts, 500, 502, 503, 504, 429, after the client's retries) is
+    /// saved and sent later: you get [`EnqueueResult::Deferred`] instead of
+    /// the error.
+    ///
+    /// Always gives the task a UUIDv7 `task_id` if it has none (even with
+    /// retries off), so a late send can't create it twice. Other errors
+    /// (400, 401, 404, `already_exists`, invalid arguments) are returned as
+    /// errors and nothing is saved. If saving fails, you get the original
+    /// pushq error and the store error goes to [`Fallback::on_error`].
+    /// Without a fallback store it behaves like `create_task`.
+    ///
+    /// ```no_run
+    /// # async fn run(pq: pushq::Client) -> pushq::Result<()> {
+    /// let res = pq.enqueue("emails", &pushq::TaskCreate::to_path("/hooks/welcome")).await?;
+    /// if res.is_deferred() {
+    ///     println!("pushq is down; {} will be sent later", res.task_id());
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn enqueue(&self, queue: &str, task: &TaskCreate) -> Result<EnqueueResult> {
+        check_task(task).map_err(Error::InvalidArgument)?;
+        let task = ensure_id(task);
+        let first_attempt = Utc::now();
+        let (res, call) = self.create_one(queue, &task).await;
+        let err = match res {
+            Ok(t) => return Ok(EnqueueResult::Created(t)),
+            Err(e) => e,
+        };
+        let Some(fb) = &self.fallback else {
+            return Err(err);
+        };
+        if !deferrable(&err) {
+            return Err(err);
+        }
+        let task_id = task.task_id.clone().unwrap_or_default();
+        let Ok(request) = serde_json::to_value(&*task) else {
+            return Err(err);
+        };
+        let mut rec = Record::new(&self.base_url, queue, &task_id, request, first_attempt);
+        rec.attempts = call.attempts;
+        rec.may_have_applied = call.reached;
+        rec.last_error = short_error(&err);
+        if !fb.save(&rec).await {
+            return Err(err);
+        }
+        fb.deferred(&rec.info(), &err);
+        fb.wake();
+        Ok(EnqueueResult::Deferred {
+            task_id,
+            error: err,
+        })
+    }
+
+    /// [`create_tasks`](Self::create_tasks) with the fallback store: like
+    /// [`enqueue`](Self::enqueue) for a batch. If the whole request fails
+    /// because pushq is unreachable or failing, every item is saved as its
+    /// own record (all or nothing: if one can't be saved, the others are
+    /// removed again and you get the original error). Items that fail with
+    /// `internal` in an otherwise successful response are saved too (or come
+    /// back as `Failed` if saving fails). Other per-item errors come back as
+    /// [`BatchEnqueueResult::Failed`]. Every item gets a `task_id`. Results
+    /// are in input order.
+    pub async fn enqueue_tasks(
+        &self,
+        queue: &str,
+        tasks: &[TaskCreate],
+    ) -> Result<Vec<BatchEnqueueResult>> {
+        self.enqueue_batch(queue, tasks, None).await
+    }
+
+    /// [`enqueue_tasks`](Self::enqueue_tasks), creating the queue from
+    /// `config` first if it doesn't exist; saved records carry the config
+    /// too.
+    pub async fn enqueue_tasks_with_queue(
+        &self,
+        queue: &str,
+        tasks: &[TaskCreate],
+        config: &QueueConfig,
+    ) -> Result<Vec<BatchEnqueueResult>> {
+        self.enqueue_batch(queue, tasks, Some(config)).await
+    }
+
+    async fn enqueue_batch(
+        &self,
+        queue: &str,
+        tasks: &[TaskCreate],
+        create_queue: Option<&QueueConfig>,
+    ) -> Result<Vec<BatchEnqueueResult>> {
+        check_batch(tasks)?;
+        let tasks: Vec<Cow<'_, TaskCreate>> = tasks.iter().map(ensure_id).collect();
+        let first_attempt = Utc::now();
+        let (res, call) = self.send_batch(queue, &tasks, create_queue).await;
+        let id = |i: usize| tasks[i].task_id.clone().unwrap_or_default();
+        let defer = |i: usize, may_have_applied| Deferral {
+            queue,
+            task: &tasks[i],
+            create_queue,
+            first_attempt,
+            attempts: call.attempts,
+            may_have_applied,
+        };
+        let results = match (res, &self.fallback) {
+            (Ok(r), _) => r,
+            (Err(e), Some(fb)) if deferrable(&e) => {
+                // All or nothing: if one can't be saved, undo the others and
+                // return the error, so an error means nothing was deferred.
+                let mut saved: Vec<Record> = Vec::with_capacity(tasks.len());
+                for i in 0..tasks.len() {
+                    let rec = self.batch_record(defer(i, call.reached), &e);
+                    if !fb.save(&rec).await {
+                        for r in &saved {
+                            if let Err(se) = fb.cfg.store.delete(&r.key()).await {
+                                fb.error(&Error::Store(se));
+                            }
+                        }
+                        return Err(e);
+                    }
+                    saved.push(rec);
+                }
+                for rec in &saved {
+                    fb.deferred(&rec.info(), &e);
+                }
+                fb.wake();
+                return Ok(saved
+                    .into_iter()
+                    .map(|r| BatchEnqueueResult::Deferred {
+                        task_id: r.task_id,
+                        error: batch_error(&e),
+                    })
+                    .collect());
+            }
+            (Err(e), _) => return Err(e),
+        };
+        let mut out: Vec<Option<BatchEnqueueResult>> = (0..tasks.len()).map(|_| None).collect();
+        for r in results {
+            if r.index >= out.len() {
+                continue;
+            }
+            let item = match (r.task, r.error, &self.fallback) {
+                (Some(t), _, _) => BatchEnqueueResult::Created(t),
+                (None, Some(e), Some(fb)) if e.code == "internal" => {
+                    let cause = item_error(&e);
+                    let rec = self.batch_record(defer(r.index, true), &cause);
+                    if fb.save(&rec).await {
+                        fb.deferred(&rec.info(), &cause);
+                        fb.wake();
+                        BatchEnqueueResult::Deferred {
+                            task_id: rec.task_id,
+                            error: e,
+                        }
+                    } else {
+                        BatchEnqueueResult::Failed {
+                            task_id: id(r.index),
+                            error: e,
+                        }
+                    }
+                }
+                (None, e, _) => BatchEnqueueResult::Failed {
+                    task_id: id(r.index),
+                    error: e.unwrap_or_else(missing_result),
+                },
+            };
+            out[r.index] = Some(item);
+        }
+        Ok(out
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                r.unwrap_or_else(|| BatchEnqueueResult::Failed {
+                    task_id: id(i),
+                    error: missing_result(),
+                })
+            })
+            .collect())
+    }
+
+    /// The fallback record for one batch item.
+    fn batch_record(&self, d: Deferral<'_>, cause: &Error) -> Record {
+        let task_id = d.task.task_id.clone().unwrap_or_default();
+        let mut request = serde_json::to_value(d.task).unwrap_or_default();
+        if let (serde_json::Value::Object(m), Some(cq)) = (&mut request, d.create_queue)
+            && let Ok(v) = serde_json::to_value(cq)
+        {
+            m.insert("create_queue".into(), v);
+        }
+        let mut rec = Record::new(&self.base_url, d.queue, &task_id, request, d.first_attempt);
+        rec.attempts = d.attempts;
+        rec.may_have_applied = d.may_have_applied;
+        rec.last_error = short_error(cause);
+        rec
+    }
+
+    /// Sends the tasks saved in the fallback store, once: one pass over the
+    /// store. Records of other base URLs, and records another client is
+    /// sending right now, are skipped. The pass stops early if pushq is
+    /// still unreachable (those records stay for later). Without a fallback
+    /// store, does nothing.
+    ///
+    /// Short-lived processes (scripts, serverless functions, CLIs) should
+    /// call this before exiting, since the background flusher may not get
+    /// the chance.
+    pub async fn flush(&self) -> FlushReport {
+        match &self.fallback {
+            Some(fb) => fallback::pass(self, fb, None).await.0,
+            None => FlushReport::default(),
+        }
+    }
+
+    /// The number of records in the fallback store (0 without one).
+    pub async fn pending_count(&self) -> Result<usize> {
+        match &self.fallback {
+            Some(fb) => Ok(fb.cfg.store.list().await?.len()),
+            None => Ok(0),
+        }
+    }
+
+    /// Stops the background flusher, waiting for the record it is sending
+    /// (if any) to finish. Affects every clone of this client. `enqueue`
+    /// still saves records afterwards, and [`flush`](Self::flush) still
+    /// works.
+    pub async fn shutdown(&self) {
+        if let Some(fb) = &self.fallback {
+            fb.shutdown().await;
         }
     }
 
@@ -345,16 +614,18 @@ impl Client {
         tasks: &[TaskCreate],
         create_queue: Option<&QueueConfig>,
     ) -> Result<Vec<BatchResult>> {
-        if tasks.iter().any(|t| t.create_queue.is_some()) {
-            return Err(Error::InvalidArgument(
-                "TaskCreate.create_queue is not allowed in a batch; use create_tasks_with_queue"
-                    .into(),
-            ));
-        }
-        for (i, t) in tasks.iter().enumerate() {
-            check_task(t).map_err(|m| Error::InvalidArgument(format!("tasks[{i}]: {m}")))?;
-        }
+        check_batch(tasks)?;
         let tasks: Vec<Cow<'_, TaskCreate>> = tasks.iter().map(|t| self.with_id(t)).collect();
+        self.send_batch(queue, &tasks, create_queue).await.0
+    }
+
+    /// The batch request after the checks, with lost-response recovery.
+    async fn send_batch(
+        &self,
+        queue: &str,
+        tasks: &[Cow<'_, TaskCreate>],
+        create_queue: Option<&QueueConfig>,
+    ) -> (Result<Vec<BatchResult>>, Call) {
         #[derive(Serialize)]
         struct Body<'a> {
             tasks: &'a [Cow<'a, TaskCreate>],
@@ -366,19 +637,23 @@ impl Client {
             #[serde(default)]
             results: Vec<BatchResult>,
         }
-        let (res, maybe_done) = self
-            .call(
+        let mut call = self
+            .call_full(
                 Class::Safe,
                 Method::POST,
                 &format!("/v1/queues/{}/tasks:batch", esc(queue)),
                 Some(&Body {
-                    tasks: &tasks,
+                    tasks,
                     create_queue,
                 }),
             )
             .await;
-        let mut out: Out = decode(res?)?;
-        if maybe_done {
+        let res = std::mem::replace(&mut call.res, Ok(bytes::Bytes::new()));
+        let mut out: Out = match res.and_then(decode) {
+            Ok(o) => o,
+            Err(e) => return (Err(e), call),
+        };
+        if call.maybe_done {
             // An earlier attempt created these; its response was lost. A
             // task_id repeated within the batch is a real duplicate after
             // its first occurrence.
@@ -396,7 +671,7 @@ impl Client {
                 }
             }
         }
-        Ok(out.results)
+        (Ok(out.results), call)
     }
 
     /// A task without its headers and body.
@@ -491,26 +766,52 @@ impl Client {
         path: &str,
         body: Option<&B>,
     ) -> (Result<bytes::Bytes>, bool) {
+        let c = self.call_full(class, method, path, body).await;
+        (c.res, c.maybe_done)
+    }
+
+    /// [`call`](Self::call), also counting attempts and whether any of them
+    /// (the last one included) may have reached the server.
+    async fn call_full<B: Serialize + ?Sized>(
+        &self,
+        class: Class,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Call {
+        let mut call = Call {
+            res: Ok(bytes::Bytes::new()),
+            maybe_done: false,
+            attempts: 0,
+            reached: false,
+        };
         // Serialized once, so every attempt sends the same bytes.
         let body = match body.map(serde_json::to_vec).transpose() {
             Ok(b) => b.map(bytes::Bytes::from),
-            Err(e) => return (Err(Error::InvalidArgument(e.to_string())), false),
+            Err(e) => {
+                call.res = Err(Error::InvalidArgument(e.to_string()));
+                return call;
+            }
         };
         let url = format!("{}{}", self.base_url, path);
         let start = Instant::now();
-        let mut n = 0;
-        let mut maybe_done = false;
         loop {
+            call.attempts += 1;
             let failure = match self.attempt(method.clone(), &url, body.clone()).await {
-                Ok(bytes) => return (Ok(bytes), maybe_done),
+                Ok(bytes) => {
+                    call.res = Ok(bytes);
+                    return call;
+                }
                 Err(f) => f,
             };
+            let n = call.attempts - 1;
             let Some(wait) = self.retry.delay(class, &failure, n, start.elapsed()) else {
-                return (Err(failure.err), maybe_done);
+                call.reached = call.maybe_done || failure.may_have_reached_server();
+                call.res = Err(failure.err);
+                return call;
             };
-            maybe_done |= failure.may_have_reached_server();
+            call.maybe_done |= failure.may_have_reached_server();
             tokio::time::sleep(wait).await;
-            n += 1;
         }
     }
 
@@ -527,7 +828,8 @@ impl Client {
         })
     }
 
-    async fn attempt(
+    /// One request, no retries.
+    pub(crate) async fn attempt(
         &self,
         method: Method,
         url: &str,
@@ -558,6 +860,60 @@ impl Client {
             retry_after,
         })
     }
+}
+
+/// How a [`Client::call_full`] went.
+#[derive(Debug)]
+struct Call {
+    res: Result<bytes::Bytes>,
+    /// An earlier, failed attempt may have reached the server.
+    maybe_done: bool,
+    /// Attempts made.
+    attempts: u32,
+    /// Some attempt, the last included, may have reached the server.
+    reached: bool,
+}
+
+/// The task with a generated UUIDv7 `task_id` if it has none, whatever the
+/// retry setting.
+fn ensure_id(task: &TaskCreate) -> Cow<'_, TaskCreate> {
+    if task.task_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        return Cow::Borrowed(task);
+    }
+    Cow::Owned(TaskCreate {
+        task_id: Some(uuid_v7()),
+        ..task.clone()
+    })
+}
+
+/// The checks `create_tasks` makes before sending.
+fn check_batch(tasks: &[TaskCreate]) -> Result<()> {
+    if tasks.iter().any(|t| t.create_queue.is_some()) {
+        return Err(Error::InvalidArgument(
+            "TaskCreate.create_queue is not allowed in a batch; use create_tasks_with_queue".into(),
+        ));
+    }
+    for (i, t) in tasks.iter().enumerate() {
+        check_task(t).map_err(|m| Error::InvalidArgument(format!("tasks[{i}]: {m}")))?;
+    }
+    Ok(())
+}
+
+fn missing_result() -> BatchError {
+    BatchError {
+        code: "internal".into(),
+        detail: "no result for this item".into(),
+    }
+}
+
+/// A batch item to save to the fallback store.
+struct Deferral<'a> {
+    queue: &'a str,
+    task: &'a TaskCreate,
+    create_queue: Option<&'a QueueConfig>,
+    first_attempt: chrono::DateTime<Utc>,
+    attempts: u32,
+    may_have_applied: bool,
 }
 
 fn decode<T: DeserializeOwned>(bytes: bytes::Bytes) -> Result<T> {
@@ -631,7 +987,7 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b':')
     .remove(b'@');
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     utf8_percent_encode(s, SEGMENT).to_string()
 }
 

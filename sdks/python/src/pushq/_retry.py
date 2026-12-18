@@ -38,6 +38,16 @@ class RetryConfig:
 
 DEFAULT_RETRY = RetryConfig()
 
+
+@dataclass
+class Stats:
+    """What a call's attempts did: how many were made, and whether one that
+    failed and was retried may have reached the server."""
+
+    attempts: int = 0
+    reached: bool = False
+
+
 # Retry classes.
 SAFE = "safe"
 """Idempotent (or made idempotent): retry transport failures, 500/502/503/504 and 429."""

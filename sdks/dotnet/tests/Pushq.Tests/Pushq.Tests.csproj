@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Pushq/Pushq.csproj" />
+    <ProjectReference Include="../../src/Pushq.S3/Pushq.S3.csproj" />
   </ItemGroup>
 
 </Project>
