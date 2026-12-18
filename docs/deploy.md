@@ -22,7 +22,8 @@ Restart=always
 RestartSec=2
 User=pushq
 StateDirectory=pushq
-# SIGTERM → graceful drain (finishes in-flight dispatches, ≤ drain_timeout)
+# SIGTERM → graceful drain: the API keeps serving while in-flight dispatches
+# finish (≤ drain_timeout), then open API requests get up to 10s more.
 TimeoutStopSec=45
 
 [Install]
@@ -85,8 +86,11 @@ one currently runs the dispatcher (`"role": "leader"`).
 
 1. Add a **PostgreSQL** database (not public) and a **Docker Image** app:
    `ghcr.io/blissfulrays/pushq:<version>`, or `:edge` to follow every release.
-2. App settings: exposed port `8080`, your domain, health check **off** (the
-   image is distroless, so Coolify's in-container curl/wget check can't run).
+2. App settings: exposed port `8080`, your domain, Coolify's health check
+   **off**. The image is distroless, so Coolify's in-container curl/wget
+   check can't run; the image's own `HEALTHCHECK` (`pushq healthcheck`) is
+   used instead, and Traefik only routes to the new container once it
+   reports healthy, about a second after it starts listening.
 3. Environment: `PUSHQ_DB=postgres://USER:PASS@<database-uuid>:5432/DB?sslmode=disable`
    (the database's internal hostname is its Coolify UUID).
 
@@ -101,8 +105,13 @@ GitHub.
 
 1. Start the new instance (it serves the API immediately; dispatcher role is
    `follower`).
-2. SIGTERM the old one: it releases dispatcher leadership instantly, then
-   drains in-flight dispatches (up to `dispatcher.drain_timeout`, default 30s).
+2. SIGTERM the old one: it releases dispatcher leadership instantly and
+   drains in-flight dispatches (up to `dispatcher.drain_timeout`, default
+   30s). Its API keeps answering throughout, so requests a proxy still routes
+   to it succeed; `/readyz` answers 503 from the moment SIGTERM arrives, so
+   proxies that probe it stop sending new traffic. Once the drain finishes it
+   stops accepting connections and gives open requests up to 10s.
+   Give the process at least `drain_timeout` + 10s before a SIGKILL.
 3. The new instance acquires leadership within ~5s and claims from where the
    old one left off. Lease fencing guarantees no task is delivered twice
    during the overlap.

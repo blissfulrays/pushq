@@ -31,3 +31,9 @@ EXPOSE 8080
 ENV PUSHQ_DB=sqlite:/data/pushq.db
 ENTRYPOINT ["/pushq"]
 CMD ["serve"]
+# The image has no shell or curl, so the binary checks itself (GET /healthz).
+# start-interval polls every second while starting, so a new container is
+# marked healthy, and gets traffic from proxies that honour health (Traefik),
+# about a second after it starts listening.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --start-interval=1s --retries=3 \
+    CMD ["/pushq", "healthcheck"]

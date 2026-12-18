@@ -14,6 +14,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.Draining != nil && s.Draining() {
+		writeProblem(w, r, http.StatusServiceUnavailable, CodeInternal, "shutting down")
+		return
+	}
 	if err := s.Store.Ping(r.Context()); err != nil {
 		writeProblem(w, r, http.StatusServiceUnavailable, CodeInternal, "database unreachable")
 		return
