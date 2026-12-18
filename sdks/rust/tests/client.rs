@@ -629,3 +629,31 @@ fn task_and_stats_read_fields() {
         (7, 1, 4)
     );
 }
+
+#[tokio::test]
+async fn unlimited_max_attempts() {
+    // -1 means unlimited: it must be sendable and must decode on queues and tasks.
+    let (srv, c) = recorder().await;
+    let cfg = QueueConfig {
+        retry: Some(Retry {
+            max_attempts: Some(-1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    c.upsert_queue("q", &cfg).await.unwrap();
+    assert_eq!(
+        body(&requests(&srv).await[0]),
+        json!({"retry": {"max_attempts": -1}})
+    );
+
+    let q: Queue =
+        serde_json::from_str(r#"{"name":"q","state":"running","retry":{"max_attempts":-1}}"#)
+            .unwrap();
+    assert_eq!(q.retry.max_attempts, -1);
+    let t: Task = serde_json::from_str(
+        r#"{"id":"t","queue":"q","state":"pending","retry":{"max_attempts":-1}}"#,
+    )
+    .unwrap();
+    assert_eq!(t.retry.unwrap().max_attempts, Some(-1));
+}
