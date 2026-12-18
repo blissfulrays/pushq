@@ -1,0 +1,44 @@
+[package]
+name = "pushq"
+# Placeholder: the release workflow sets the real version from the git tag.
+version = "1.0.0-dev"
+edition = "2024"
+rust-version = "1.88"
+description = "Rust client for pushq, the HTTP push task queue: rate limits, retries, scheduling and signed delivery."
+license = "MIT"
+repository = "https://github.com/blissfulrays/pushq"
+homepage = "https://pushqueue.dev"
+documentation = "https://docs.rs/pushq"
+readme = "README.md"
+keywords = ["task-queue", "webhooks", "cloud-tasks", "queue", "pushq"]
+categories = ["api-bindings", "web-programming::http-client", "asynchronous"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE"]
+
+[features]
+default = ["rustls"]
+# TLS backend for reqwest. Enable exactly one (or bring your own reqwest
+# client via ClientBuilder::http_client and disable both).
+rustls = ["reqwest/rustls"]
+native-tls = ["reqwest/native-tls"]
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["serde", "std", "clock"] }
+hmac = "0.13.0"
+http = "1.6.0"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+serde_urlencoded = "0.7.1"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "process"] }
+wiremock = "0.6.5"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

@@ -192,3 +192,32 @@ jobs:
             ls target/pushq-*-$suffix.jar >/dev/null || { echo "$suffix jar missing (Maven Central requires it)"; exit 1; }
           done
           echo "jar OK: Java 11 bytecode, module name, license, sources + javadoc"
+
+  sdk-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.26" }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "clippy, rustfmt" }
+      - run: go build -o pushq ./cmd/pushq
+      - run: cd sdks/rust && cargo fmt --check
+      - run: cd sdks/rust && cargo clippy --all-targets --all-features -- -D warnings
+      # Unit, wire-format and doc tests, plus end-to-end tests against the
+      # real server.
+      - run: cd sdks/rust && PUSHQ_BIN=$GITHUB_WORKSPACE/pushq cargo test
+      - run: cd sdks/rust && cargo check --no-default-features --features native-tls
+      - run: cd sdks/rust && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+      # Packages exactly what crates.io would get and builds it from the
+      # tarball. A published version can never be changed, only yanked.
+      - run: cd sdks/rust && cargo package
+
+  # rust-version in Cargo.toml is a promise; prove the library still builds
+  # on it (the resolver picks dependency versions that support it).
+  sdk-rust-msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - run: cd sdks/rust && cargo check --lib

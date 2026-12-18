@@ -50,6 +50,11 @@ sdk-test-dotnet: build-go
 sdk-test-java:
 	cd sdks/java && mvn -q package
 
+.PHONY: sdk-test-rust
+sdk-test-rust: build-go
+	cd sdks/rust && cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && \
+		PUSHQ_BIN=$(CURDIR)/pushq cargo test
+
 .PHONY: release-dry
 release-dry: web ## GoReleaser snapshot build
 	goreleaser release --snapshot --clean
