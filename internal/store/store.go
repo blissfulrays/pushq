@@ -56,6 +56,9 @@ type Store interface {
 	CreateTasks(ctx context.Context, ts []NewTask, now time.Time) ([]TaskResult, error)
 	GetTask(ctx context.Context, queue, taskID string, view View) (Task, error)
 	ListTasks(ctx context.Context, opts ListTasksOpts) ([]Task, string, error)
+	// ListFailedTasks lists failed or expired tasks across queues, newest
+	// finished_at first. Its page token is opaque, like ListTasks'.
+	ListFailedTasks(ctx context.Context, opts ListFailedTasksOpts) ([]Task, string, error)
 	// DeleteTask tombstones the row (state=deleted) for the dedup window.
 	DeleteTask(ctx context.Context, queue, taskID string, now time.Time) error
 	// ForceRun moves a pending task's schedule_time to now and emits

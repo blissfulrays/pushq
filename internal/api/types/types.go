@@ -279,6 +279,43 @@ type TaskList struct {
 	NextPageToken string         `json:"next_page_token,omitempty"`
 }
 
+// FailureSummary groups failed (or expired) tasks by their last response.
+type FailureSummary struct {
+	State string    `json:"state" doc:"failed or expired."`
+	Since time.Time `json:"since"`
+	Until time.Time `json:"until"`
+	// Scanned counts the tasks read. When Complete is false the scan
+	// stopped at max_tasks, and the groups cover OldestScannedAt..Until.
+	Scanned         int            `json:"scanned" doc:"Tasks read to build the groups."`
+	Complete        bool           `json:"complete" doc:"False when the scan stopped at max_tasks before reaching since; the groups then cover oldest_scanned_at to until."`
+	OldestScannedAt *time.Time     `json:"oldest_scanned_at,omitempty"`
+	Groups          []FailureGroup `json:"groups"`
+	OtherGroups     int            `json:"other_groups" doc:"Groups left out by limit."`
+}
+
+type FailureGroup struct {
+	Status          int              `json:"status,omitempty" doc:"Last response's HTTP status; absent when there was none (timeout, connection error)."`
+	Error           string           `json:"error" doc:"Last error with IDs, numbers and timestamps replaced by placeholders (unless normalize=false)."`
+	Count           int              `json:"count"`
+	Queues          int              `json:"queues" doc:"Distinct queues with this failure."`
+	FirstFinishedAt time.Time        `json:"first_finished_at"`
+	LastFinishedAt  time.Time        `json:"last_finished_at"`
+	TopQueues       []FailureQueue   `json:"top_queues" doc:"Up to 5 queues with the most of this failure."`
+	Examples        []FailureExample `json:"examples" doc:"Up to 3 of the most recent tasks, with their error as recorded."`
+}
+
+type FailureQueue struct {
+	Queue string `json:"queue"`
+	Count int    `json:"count"`
+}
+
+type FailureExample struct {
+	Queue      string    `json:"queue"`
+	TaskID     string    `json:"task_id"`
+	FinishedAt time.Time `json:"finished_at"`
+	Error      string    `json:"error"`
+}
+
 type BatchResult struct {
 	Index int           `json:"index"`
 	Task  *TaskResponse `json:"task,omitempty"`
