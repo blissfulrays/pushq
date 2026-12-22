@@ -621,6 +621,24 @@ type ListTasksOpts struct {
 	PageToken string
 }
 
+// ListFailedTasksOpts lists tasks that ended without succeeding, across
+// queues, newest finish first.
+type ListFailedTasksOpts struct {
+	// QueuePrefix keeps queues whose stored name starts with it (the caller's
+	// namespace plus any folder); "" means every queue.
+	QueuePrefix string
+	// RootOnly skips namespaced queue names (an app without a namespace).
+	RootOnly bool
+	// State is TaskFailed (ran out of attempts) or TaskExpired.
+	State TaskState
+	// Since and Until bound finished_at: Since <= finished_at < Until. Zero
+	// means unbounded.
+	Since, Until time.Time
+	View         View
+	PageSize     int // default 100, max 1000
+	PageToken    string
+}
+
 type QueueStats struct {
 	Pending         int64 // due now or overdue
 	Running         int64

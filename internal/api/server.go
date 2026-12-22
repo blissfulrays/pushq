@@ -108,6 +108,10 @@ func (s *Server) Router() http.Handler {
 			write.Post("/queues/{queue}/tasks/{taskID}:run", s.handleTaskRun)
 			read.Get("/queues/{queue}/tasks/{taskID}/attempts", s.handleAttemptsList)
 
+			// Failed tasks across queues name queues, so they need list access.
+			r.With(s.require(auth.PermList)).Get("/tasks", s.handleFailedTaskList)
+			r.With(s.require(auth.PermList)).Get("/tasks:failures", s.handleFailureSummary)
+
 			r.With(s.require(auth.PermList)).Get("/queues", s.handleQueueList)
 			r.With(s.require(auth.PermList)).Get("/queues:count", s.handleQueueCount)
 			r.With(s.require(auth.PermDeleteQueue)).Delete("/queues/{queue}", s.handleQueueDelete)

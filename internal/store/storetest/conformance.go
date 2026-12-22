@@ -641,6 +641,108 @@ func Run(t *testing.T, factory Factory) {
 		}
 	})
 
+	t.Run("ListFailedTasks", func(t *testing.T) {
+		s := factory(t)
+		queues := map[string]store.Queue{}
+		for _, name := range []string{"ns:ig/a", "ns:ig/b", "ns:fb", "root"} {
+			queues[name] = mustQueue(t, s, name)
+		}
+		// finish claims one task and ends it with outcome at `at`.
+		finish := func(queue, id string, at time.Time, outcome store.Outcome, status int) {
+			t.Helper()
+			mustTask(t, s, newTask(queue, id, t0), t0)
+			q := queues[queue]
+			claimed := claimAll(t, s, q, 1, at, "tok-"+id)
+			if len(claimed) != 1 || claimed[0].ID != id {
+				t.Fatalf("claim %s: %+v", id, claimed)
+			}
+			att := store.Attempt{TaskPK: claimed[0].PK, QueueID: q.ID, Number: 1, DispatchTime: at,
+				ResponseStatus: status, ErrorKind: "non_2xx", ErrorSnippet: "boom " + id}
+			if outcome == store.OutcomeSucceeded {
+				att.ErrorKind, att.ErrorSnippet = "", ""
+			}
+			if ok, err := s.FinishAttempt(ctx, at, claimed[0].PK, "tok-"+id, att, outcome, time.Time{}); !ok || err != nil {
+				t.Fatalf("finish %s: ok=%v err=%v", id, ok, err)
+			}
+		}
+		at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+		finish("ns:ig/a", "f1", at(1), store.OutcomeFailed, 500)
+		finish("ns:fb", "f2", at(2), store.OutcomeFailed, 400)
+		finish("ns:ig/b", "f3", at(3), store.OutcomeFailed, 500)
+		finish("ns:ig/a", "f4", at(3), store.OutcomeFailed, 500) // same finish time as f3
+		finish("root", "f5", at(4), store.OutcomeFailed, 500)
+		finish("ns:ig/a", "ok", at(5), store.OutcomeSucceeded, 200)
+		finish("ns:ig/b", "exp", at(6), store.OutcomeExpired, 503)
+
+		ids := func(ts []store.Task) []string {
+			var out []string
+			for _, t := range ts {
+				out = append(out, t.ID)
+			}
+			return out
+		}
+		list := func(opts store.ListFailedTasksOpts) ([]store.Task, string) {
+			t.Helper()
+			if opts.State == "" {
+				opts.State = store.TaskFailed
+			}
+			ts, next, err := s.ListFailedTasks(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ts, next
+		}
+		eq := func(what string, got, want []string) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s: got %v, want %v", what, got, want)
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("%s: got %v, want %v", what, got, want)
+				}
+			}
+		}
+
+		all, _ := list(store.ListFailedTasksOpts{})
+		eq("all", ids(all), []string{"f5", "f4", "f3", "f2", "f1"})
+		if all[0].LastStatus != 500 || all[0].LastError != "non_2xx: boom f5" || all[0].State != store.TaskFailed ||
+			all[0].FinishedAt == nil || !all[0].FinishedAt.Equal(at(4)) || all[0].Queue != "root" {
+			t.Fatalf("task fields: %+v", all[0])
+		}
+
+		ns, _ := list(store.ListFailedTasksOpts{QueuePrefix: "ns:"})
+		eq("namespace", ids(ns), []string{"f4", "f3", "f2", "f1"})
+		folder, _ := list(store.ListFailedTasksOpts{QueuePrefix: "ns:ig/"})
+		eq("folder", ids(folder), []string{"f4", "f3", "f1"})
+		root, _ := list(store.ListFailedTasksOpts{RootOnly: true})
+		eq("root only", ids(root), []string{"f5"})
+		window, _ := list(store.ListFailedTasksOpts{Since: at(2), Until: at(4)})
+		eq("window", ids(window), []string{"f4", "f3", "f2"})
+		expired, _ := list(store.ListFailedTasksOpts{State: store.TaskExpired})
+		eq("expired", ids(expired), []string{"exp"})
+		if expired[0].State != store.TaskExpired {
+			t.Fatalf("expired state: %s", expired[0].State)
+		}
+
+		// Pages of 2 walk the same order, including across the f3/f4 tie.
+		var walked []string
+		token := ""
+		for range 10 {
+			page, next := list(store.ListFailedTasksOpts{PageSize: 2, PageToken: token})
+			walked = append(walked, ids(page)...)
+			if next == "" {
+				break
+			}
+			token = next
+		}
+		eq("pages", walked, []string{"f5", "f4", "f3", "f2", "f1"})
+
+		if _, _, err := s.ListFailedTasks(ctx, store.ListFailedTasksOpts{PageToken: "!!"}); !errors.Is(err, store.ErrFailedPrecondition) {
+			t.Fatalf("bad token: %v", err)
+		}
+	})
+
 	t.Run("QueueStats", func(t *testing.T) {
 		s := factory(t)
 		q := mustQueue(t, s, "q1")

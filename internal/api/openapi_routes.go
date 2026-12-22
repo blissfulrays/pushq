@@ -48,6 +48,11 @@ var (
 	pageSize   = queryParam{Name: "page_size", Doc: "Items per page.", Integer: true}
 	pageToken  = queryParam{Name: "page_token", Doc: "`next_page_token` from the previous page."}
 	taskView   = queryParam{Name: "view", Doc: "`full` includes headers and body.", Enum: []string{"basic", "full"}}
+
+	failedState = queryParam{Name: "state", Doc: "`failed` (ran out of attempts; the default) or `expired`.", Enum: []string{"failed", "expired"}}
+	queuePrefix = queryParam{Name: "queue_prefix", Doc: "Only queues whose name starts with this; `instagram/` covers a folder."}
+	failedSince = queryParam{Name: "since", Doc: "Only tasks that finished at or after this: an RFC 3339 time or a duration before now (`30m`, `6h`, `7d`)."}
+	failedUntil = queryParam{Name: "until", Doc: "Only tasks that finished before this: an RFC 3339 time or a duration before now."}
 )
 
 var routeDocs = map[string]opDoc{
@@ -118,6 +123,23 @@ var routeDocs = map[string]opDoc{
 		Response: types.TaskResponse{}, Description: "Bypasses rate limits and the paused state."},
 	"GET /v1/queues/{queue}/tasks/{taskID}/attempts": {Tag: "Tasks", Summary: "A task's delivery attempts (newest first)",
 		Access: accessRead, Response: types.AttemptList{}},
+	"GET /v1/tasks": {Tag: "Tasks", Summary: "List failed tasks across queues (latest finish first)", Access: accessList,
+		Response: types.TaskList{},
+		Description: "Tasks that ran out of attempts (or expired) in any queue, newest `finished_at` first. " +
+			"`last_attempt` carries each task's last status and error, which includes the start of the response body. " +
+			"Failed tasks are kept for the server's failed-task retention (7 days by default).",
+		Query: []queryParam{failedState, queuePrefix, failedSince, failedUntil, taskView, pageSize, pageToken}},
+	"GET /v1/tasks:failures": {Tag: "Tasks", Summary: "Group failed tasks by error", Access: accessList,
+		Response: types.FailureSummary{},
+		Description: "Reads failed (or expired) tasks across queues, newest first, and groups them by last status and error, " +
+			"most common first. IDs, long numbers and timestamps in errors are replaced by placeholders so the same failure groups together " +
+			"(`normalize=false` groups by the exact text). Reads at most `max_tasks` tasks; `complete` is false when it stopped early.",
+		Query: []queryParam{failedState, queuePrefix,
+			{Name: "since", Doc: "Only tasks that finished at or after this: an RFC 3339 time or a duration before now (`30m`, `6h`, `7d`). Default `1h`."},
+			failedUntil,
+			{Name: "limit", Doc: "Most groups returned (default 50, max 500).", Integer: true},
+			{Name: "max_tasks", Doc: "Most tasks read (default 20000, max 200000).", Integer: true},
+			{Name: "normalize", Doc: "`false` groups by the exact error text.", Enum: []string{"true", "false"}}}},
 
 	// --- sign-in ---
 	"GET /v1/auth/session": {Tag: "Sign-in", Summary: "Who am I, and how does this server sign people in?", Access: accessPublic,

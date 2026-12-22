@@ -36,6 +36,14 @@ type client struct {
 
 func newAccountsServer(t *testing.T, keys []config.APIKey) string {
 	t.Helper()
+	base, _ := newAccountsServerStore(t, keys)
+	return base
+}
+
+// newAccountsServerStore is newAccountsServer that also returns its store
+// (it runs no dispatcher; tests move tasks through the store directly).
+func newAccountsServerStore(t *testing.T, keys []config.APIKey) (string, *sqlite.Store) {
+	t.Helper()
 	st, err := sqlite.Open("sqlite:" + filepath.Join(t.TempDir(), "acc.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +60,7 @@ func newAccountsServer(t *testing.T, keys []config.APIKey) string {
 	}
 	ts := httptest.NewServer(srv.Router())
 	t.Cleanup(ts.Close)
-	return ts.URL
+	return ts.URL, st
 }
 
 func newClient(t *testing.T, base string) *client {
