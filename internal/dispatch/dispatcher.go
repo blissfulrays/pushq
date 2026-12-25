@@ -213,6 +213,18 @@ func (d *Dispatcher) lead(ctx context.Context, lost <-chan struct{}) {
 	lastSweep := d.clock.Now()
 	lastCleanup := d.clock.Now()
 
+	// Cleanup runs beside the loop, one pass at a time: its deletes can take
+	// seconds on a large table, and nothing is claimed while the loop waits.
+	cleanupCtx, stopCleanup := context.WithCancel(ctx)
+	cleanupDone := make(chan bool, 1) // reports whether a backlog remains
+	cleaning := false
+	defer func() {
+		stopCleanup()
+		if cleaning {
+			<-cleanupDone
+		}
+	}()
+
 	for {
 		now := d.clock.Now()
 
@@ -221,7 +233,7 @@ func (d *Dispatcher) lead(ctx context.Context, lost <-chan struct{}) {
 		if t := lastSweep.Add(d.opts.SweepInterval); t.Before(wake) {
 			wake = t
 		}
-		if t := lastCleanup.Add(d.opts.CleanupInterval); t.Before(wake) {
+		if t := lastCleanup.Add(d.opts.CleanupInterval); !cleaning && t.Before(wake) {
 			wake = t
 		}
 		if hw := d.h.nextWake(); !hw.IsZero() && hw.Before(wake) {
@@ -247,6 +259,13 @@ func (d *Dispatcher) lead(ctx context.Context, lost <-chan struct{}) {
 		case msg := <-d.doneCh:
 			timer.Stop()
 			d.handleDone(msg)
+		case more := <-cleanupDone:
+			timer.Stop()
+			cleaning = false
+			if more {
+				// Backlog left: come back in cleanupRetry, not a full interval.
+				lastCleanup = d.clock.Now().Add(cleanupRetry - d.opts.CleanupInterval)
+			}
 		}
 		d.coalesce(ctx)
 
@@ -255,12 +274,10 @@ func (d *Dispatcher) lead(ctx context.Context, lost <-chan struct{}) {
 			d.sweep(ctx, now)
 			lastSweep = now
 		}
-		if !now.Before(lastCleanup.Add(d.opts.CleanupInterval)) {
+		if !cleaning && !now.Before(lastCleanup.Add(d.opts.CleanupInterval)) {
 			lastCleanup = now
-			if d.cleanup(ctx, now) {
-				// Backlog left: come back in cleanupRetry, not a full interval.
-				lastCleanup = now.Add(cleanupRetry - d.opts.CleanupInterval)
-			}
+			cleaning = true
+			go func() { cleanupDone <- d.cleanup(cleanupCtx, now) }()
 		}
 		if !now.Before(lastReconcile.Add(d.opts.ReconcileInterval)) {
 			d.reconcile(ctx)
@@ -722,15 +739,17 @@ func (d *Dispatcher) sweepLeases(ctx context.Context, now time.Time) {
 
 const (
 	cleanupBatch  = 1000
-	cleanupBudget = 250 * time.Millisecond // per pass; runs on the loop goroutine
+	cleanupBudget = 250 * time.Millisecond // per pass; checked between statements
 	cleanupRetry  = time.Second            // next pass when a backlog remains
+	cleanupSlow   = time.Second            // log a cleanup step that takes this long
 )
 
 // cleanup deletes expired terminal tasks and purged rows in batches until
 // none are left or the time budget is spent. It reports whether a backlog
 // remains, in which case the caller should run it again soon rather than
 // after a full CleanupInterval — one fixed batch per interval cannot keep up
-// with sustained throughput.
+// with sustained throughput. It runs outside the loop goroutine, so it must
+// not touch loop-owned state.
 func (d *Dispatcher) cleanup(ctx context.Context, now time.Time) (more bool) {
 	deadline := time.Now().Add(cleanupBudget)
 	terminalDone, purgedDone := false, false
@@ -741,7 +760,12 @@ func (d *Dispatcher) cleanup(ctx context.Context, now time.Time) (more bool) {
 		if !terminalDone {
 			// Up to cleanupBatch rows per state; fewer in total means every
 			// state is drained.
+			start := time.Now()
 			n, err := d.st.CleanupTerminal(ctx, now, d.opts.RetentionSucceeded, d.opts.RetentionFailed, d.opts.DedupWindow, cleanupBatch)
+			d.logSlowCleanup("terminal", start, n)
+			if ctx.Err() != nil {
+				return true // leadership ended or shutting down
+			}
 			if err != nil {
 				d.log.Error("cleanup terminal", "err", err)
 				terminalDone = true
@@ -750,7 +774,12 @@ func (d *Dispatcher) cleanup(ctx context.Context, now time.Time) (more bool) {
 			}
 		}
 		if !purgedDone {
+			start := time.Now()
 			n, err := d.st.HardDeletePurged(ctx, cleanupBatch)
+			d.logSlowCleanup("purged", start, n)
+			if ctx.Err() != nil {
+				return true
+			}
 			if err != nil {
 				d.log.Error("hard delete purged", "err", err)
 				purgedDone = true
@@ -760,4 +789,10 @@ func (d *Dispatcher) cleanup(ctx context.Context, now time.Time) (more bool) {
 		}
 	}
 	return false
+}
+
+func (d *Dispatcher) logSlowCleanup(step string, start time.Time, deleted int64) {
+	if took := time.Since(start); took >= cleanupSlow {
+		d.log.Warn("slow cleanup", "step", step, "took", took.Round(time.Millisecond), "deleted", deleted)
+	}
 }
