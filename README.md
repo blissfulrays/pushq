@@ -31,6 +31,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/blissfulrays/pushq" alt="MIT license"></a>
 </p>
 
+<p align="center">
+  <a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives"></a>
+</p>
+
 ---
 
 pushq turns "do this later" into an HTTP request that actually happens. You create a **queue** that points at your app and add **tasks** to it; pushq calls your endpoint for each task at the rate you allow, retries failures with backoff, and keeps the full history of every attempt. It follows Google Cloud Tasks' semantics, so it's also a drop-in way off GCP.
